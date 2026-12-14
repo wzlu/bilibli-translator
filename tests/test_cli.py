@@ -322,7 +322,7 @@ def test_ollama_single_file_end_to_end(monkeypatch, tmp_path):
     src.write_text("# Hi", encoding="utf-8")
     calls = {}
 
-    def fake_translate(api_base, model, prompt, max_tokens, ollama=False):
+    def fake_translate(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         calls.update(api_base=api_base, model=model, ollama=ollama)
         return "# 你好"
 

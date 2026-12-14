@@ -80,7 +80,8 @@ def _atomic_write(path: str, content: str, newline: str = "\n") -> None:
 
 def translate_file(src_path: str, *, force: bool, glossary: list[str],
                    api_base: str, model: str, repair: int = 0,
-                   ollama: bool = False, fmt: str | None = None) -> TranslateResult:
+                   ollama: bool = False, fmt: str | None = None,
+                   cancel: threading.Event | None = None) -> TranslateResult:
     """翻译单个文件;已存在译文且未 --force 时跳过。
 
     fmt 缺省按扩展名推断(未知扩展名回落 md);显式指定时覆盖推断。
@@ -100,7 +101,8 @@ def translate_file(src_path: str, *, force: bool, glossary: list[str],
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         translated = _translate_document(text, glossary, api_base, model,
                                          fmt=fmt_obj, source=src_path,
-                                         repair=repair, ollama=ollama)
+                                         repair=repair, ollama=ollama,
+                                         cancel=cancel)
         _atomic_write(dst_path, translated.replace("\r\n", "\n"), newline=newline)
     except api.TranslateError as e:
         return TranslateResult("failed", f"翻译 API 错误: {e}", EX_TEMPFAIL)
@@ -113,7 +115,8 @@ def translate_file(src_path: str, *, force: bool, glossary: list[str],
 
 def _translate_document(text: str, glossary: list[str], api_base: str, model: str,
                         *, fmt: formats.Format | None = None, source: str = "",
-                        repair: int = 0, ollama: bool = False) -> str:
+                        repair: int = 0, ollama: bool = False,
+                        cancel: threading.Event | None = None) -> str:
     """文档级翻译:frontmatter 独立翻译(超过 SINGLE_CALL_LIMIT 则原样保留),正文按单次/分段策略处理。"""
     if fmt is None:
         fmt = formats.get_format("md")
@@ -133,15 +136,17 @@ def _translate_document(text: str, glossary: list[str], api_base: str, model: st
         _warn(f"md2zh: 警告: {prefix}frontmatter 过长({len(fm)} 字符),原样保留不翻译")
         head = fm
     else:
-        head = _translate_frontmatter(fm, glossary, api_base, model, ollama=ollama)
+        head = _translate_frontmatter(fm, glossary, api_base, model, ollama=ollama,
+                                      cancel=cancel)
 
     if len(protected) <= SINGLE_CALL_LIMIT:
         body = _translate_chunk(protected, glossary, api_base, model, MAX_TOKENS_SINGLE,
-                                source=source, repair=repair, ollama=ollama, fmt=fmt)
+                                source=source, repair=repair, ollama=ollama, fmt=fmt,
+                                cancel=cancel)
     else:
         body = _translate_long(protected, glossary, api_base, model,
                                mapping=mapping, source=source, repair=repair,
-                               ollama=ollama, fmt=fmt)
+                               ollama=ollama, fmt=fmt, cancel=cancel)
 
     body = fmt.restore(body, mapping)
     if head:
@@ -171,7 +176,7 @@ def _trailing_whitespace(text: str) -> str:
 
 def _repair(make_prompt, check, *, api_base: str, model: str,
             max_tokens: int, label: str, source: str = "", retries: int = 0,
-            ollama: bool = False) -> str:
+            ollama: bool = False, cancel: threading.Event | None = None) -> str:
     """校验驱动的可选重译:失败打印警告,始终返回最后一次译文。
 
     retries 为校验失败后的重译次数(0 表示不重译);校验只决定是否重试,
@@ -182,7 +187,7 @@ def _repair(make_prompt, check, *, api_base: str, model: str,
     dst = ""
     for attempt in range(retries + 1):
         dst = api.translate_text(api_base, model, make_prompt(";".join(problems)),
-                                 max_tokens, ollama=ollama)
+                                 max_tokens, ollama=ollama, cancel=cancel)
         problems = check(dst)
         if not problems:
             return dst
@@ -198,7 +203,8 @@ def _repair(make_prompt, check, *, api_base: str, model: str,
 def _translate_chunk(src: str, glossary: list[str], api_base: str, model: str,
                      max_tokens: int, context: str = "", *, source: str = "",
                      repair: int = 0, ollama: bool = False,
-                     fmt: formats.Format | None = None) -> str:
+                     fmt: formats.Format | None = None,
+                     cancel: threading.Event | None = None) -> str:
     """翻译一段文本:校验失败按 repair 可选重译,始终采用译文。"""
     if fmt is None:
         fmt = formats.get_format("md")
@@ -208,7 +214,7 @@ def _translate_chunk(src: str, glossary: list[str], api_base: str, model: str,
                                                  constraints=list(fmt.constraints)),
         check=lambda d: _check_block(src, d, fmt),
         api_base=api_base, model=model, max_tokens=max_tokens, label="块",
-        source=source, retries=repair, ollama=ollama,
+        source=source, retries=repair, ollama=ollama, cancel=cancel,
     )
     # 译文经 API strip,回挂源块首尾空白,保持分段边界与文件布局
     return _leading_whitespace(src) + dst + _trailing_whitespace(src)
@@ -217,7 +223,8 @@ def _translate_chunk(src: str, glossary: list[str], api_base: str, model: str,
 def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
                     *, mapping: dict[str, str], source: str = "",
                     repair: int = 0, ollama: bool = False,
-                    fmt: formats.Format | None = None) -> str:
+                    fmt: formats.Format | None = None,
+                    cancel: threading.Event | None = None) -> str:
     """超长文本:分段翻译,每段附前段上下文参考保证术语延续。
 
     上下文发送前还原占位符:占位符令牌不进入 API 请求,防止模型把
@@ -229,6 +236,9 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
     prev_context = ""
     half = CONTEXT_TAIL // 2
     for chunk in fmt.chunk_text(text, CHUNK_SIZE):
+        # chunk 边界协作取消:批量中断时在飞文件快速收尾,异常先于原子写,不落半成品译文
+        if cancel is not None and cancel.is_set():
+            raise api.TranslateError("已取消")
         if len(chunk) > UNSENDABLE_LIMIT:
             # 无空白切点的超大块:整块送译必被网关按总量拒绝(见 UNSENDABLE_LIMIT),
             # 原样保留不译。prev_context 不更新——机器数据的尾部对术语延续无用,
@@ -243,7 +253,8 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
         budget = min(max(MAX_TOKENS_CHUNK, len(chunk) * 2 + 200), MAX_TOKENS_CEILING)
         translated = _translate_chunk(chunk, glossary, api_base, model,
                                       budget, context=prev_context, source=source,
-                                      repair=repair, ollama=ollama, fmt=fmt)
+                                      repair=repair, ollama=ollama, fmt=fmt,
+                                      cancel=cancel)
         parts.append(translated)
         # 前段上下文:上一段(原文+译文)尾部,先还原占位符再切尾部——
         # 上下文与文件原文同形,且不可能切出半截占位符令牌
@@ -254,14 +265,15 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
 
 
 def _translate_frontmatter(fm: str, glossary: list[str], api_base: str, model: str,
-                           ollama: bool = False) -> str:
+                           ollama: bool = False,
+                           cancel: threading.Event | None = None) -> str:
     """frontmatter 独立翻译:仅译 value,不校验、不重译、不回退。
 
     key 与 --- 标记由提示词约束保持;模型偏差直接采用(信任模型取舍,同 v0.2.4 加黑)。
     """
     return api.translate_text(api_base, model,
                               api.build_frontmatter_prompt(fm, glossary),
-                              MAX_TOKENS_SINGLE, ollama=ollama)
+                              MAX_TOKENS_SINGLE, ollama=ollama, cancel=cancel)
 
 
 def parse_filelist(path: str) -> list[str]:

@@ -57,7 +57,7 @@ def test_translate_file_preserves_code_block(monkeypatch, tmp_path):
     src = tmp_path / "ABC.md"
     src.write_text("前文\n```python\nprint(1)\n```\n后文", encoding="utf-8")
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         return "译文前\n@@@CODEBLOCK_0@@@\n译文后"
 
     monkeypatch.setattr(api, "translate_text", fake)
@@ -289,7 +289,7 @@ def test_oversized_chunk_budget_scaled(monkeypatch, tmp_path):
     monkeypatch.setattr(translator, "SINGLE_CALL_LIMIT", 100)
     budgets = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         budgets.append(max_tokens)
         return big_table.rstrip()  # 原样返回(API 层 strip 后的形态)
 
@@ -311,7 +311,7 @@ def test_oversized_chunk_budget_capped(monkeypatch, tmp_path):
     monkeypatch.setattr(translator, "SINGLE_CALL_LIMIT", 100)
     budgets = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         budgets.append(max_tokens)
         return big_block.rstrip()
 
@@ -333,7 +333,7 @@ def test_long_single_line_split_into_bounded_calls(monkeypatch, tmp_path):
     monkeypatch.setattr(translator, "SINGLE_CALL_LIMIT", 100)
     budgets = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         budgets.append(max_tokens)
         return "译文"
 
@@ -353,7 +353,7 @@ def test_unsplittable_giant_block_kept_as_is(monkeypatch, capsys):
     # 24576 tokens 总量上限的 2.2~2.9 倍 → invalid_request
     calls = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         calls.append(prompt)
         return "标题译文"
 
@@ -375,7 +375,7 @@ def test_block_at_unsendable_limit_still_translated(monkeypatch):
     assert len(block) == translator.UNSENDABLE_LIMIT  # 夹具自检:算错就不是在测边界
     budgets = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         budgets.append(max_tokens)
         return block.rstrip()
 
@@ -1164,7 +1164,7 @@ def test_ollama_threads_to_translate_text(monkeypatch, tmp_path):
     src.write_text("# Hi", encoding="utf-8")
     calls = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         calls.append((api_base, model, ollama))
         return "# 你好"
 
@@ -1184,7 +1184,7 @@ def test_run_stdin_ollama_threads(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(sys, "stdin", _FakeStdin("# Hi".encode("utf-8")))
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         calls.append(ollama)
         return "# 你好"
 
@@ -1218,7 +1218,7 @@ def test_ollama_threads_through_frontmatter_and_long_edges(monkeypatch, tmp_path
     src.write_text("---\ntitle: Hello\n---\n" + "正文\n\n" * 1500, encoding="utf-8")
     calls = []
 
-    def fake(api_base, model, prompt, max_tokens, ollama=False):
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
         calls.append(ollama)
         return "译文"
 
@@ -1313,3 +1313,71 @@ def test_chunk_leading_whitespace_preserved(monkeypatch):
     result = translator._translate_chunk("  word ", [], "http://x", "m", 4096,
                                          fmt=formats.get_format("html"))
     assert result == "  译文 "
+
+
+def test_cancel_threaded_to_api_across_paths(monkeypatch, tmp_path):
+    # cancel 沿 translate_file 全链路透传到 api.translate_text(单次调用路径 +
+    # frontmatter/分段长文路径),与 ollama 透传守卫同构
+    seen = []
+
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
+        seen.append(cancel)
+        return "译文"
+
+    monkeypatch.setattr(api, "translate_text", fake)
+    cancel = threading.Event()
+    short = tmp_path / "s.md"
+    short.write_text("# Hi", encoding="utf-8")
+    r = translator.translate_file(str(short), force=False, glossary=[],
+                                  api_base="http://x", model="m", cancel=cancel)
+    assert r.status == "ok"
+    assert seen == [cancel]                     # 短文档单次调用路径
+
+    long_src = tmp_path / "l.md"
+    long_src.write_text("---\ntitle: Hello\n---\n" + "正文\n\n" * 1500,
+                        encoding="utf-8")
+    monkeypatch.setattr(translator, "SINGLE_CALL_LIMIT", 100)
+    seen.clear()
+    r = translator.translate_file(str(long_src), force=False, glossary=[],
+                                  api_base="http://x", model="m", cancel=cancel)
+    assert r.status == "ok"
+    assert len(seen) >= 3 and all(c is cancel for c in seen)  # frontmatter + 分段
+
+
+def test_translate_long_stops_between_chunks_on_cancel(monkeypatch):
+    # chunk 边界协作取消:置位后剩余 chunk 不再送 API
+    cancel = threading.Event()
+    calls = {"n": 0}
+
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
+        calls["n"] += 1
+        cancel.set()          # 第一个 chunk 译完后取消到达
+        return "译文段"
+
+    monkeypatch.setattr(api, "translate_text", fake)
+    monkeypatch.setattr(translator, "CHUNK_SIZE", 100)
+    text = "\n\n".join(f"第 {i} 段内容" for i in range(100))
+    with pytest.raises(api.TranslateError) as e:
+        translator._translate_long(text, [], "http://x", "m", mapping={},
+                                   cancel=cancel)
+    assert "已取消" in str(e.value)
+    assert calls["n"] == 1
+
+
+def test_translate_file_cancel_writes_no_partial_zh(monkeypatch, tmp_path):
+    # 端到端契约:取消的文件不落半成品译文(重跑增量续传的前提)
+    src = tmp_path / "A.md"
+    src.write_text("# Hello", encoding="utf-8")
+    cancel = threading.Event()
+    cancel.set()
+
+    def fake(api_base, model, prompt, max_tokens, ollama=False, cancel=None):
+        raise api.TranslateError("已取消")
+
+    monkeypatch.setattr(api, "translate_text", fake)
+    result = translator.translate_file(str(src), force=False, glossary=[],
+                                       api_base="http://x", model="m",
+                                       cancel=cancel)
+    assert result.status == "failed"
+    assert result.exit_code == translator.EX_TEMPFAIL
+    assert not (tmp_path / "A_zh.md").exists()
