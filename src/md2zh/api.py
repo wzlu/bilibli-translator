@@ -3,7 +3,7 @@
 import json
 import os
 import sys
-from time import sleep
+from time import monotonic, sleep
 
 import requests
 
@@ -23,6 +23,11 @@ RETRY_BACKOFF = 1.0
 # shortcut: 退避无 jitter,--filelist 多线程下若多个线程同时撞 412 会齐步退避、
 # 齐步重试(理论上可能延长限流窗口);观测到批量模式 412 成片出现时再加随机抖动
 REQUEST_TIMEOUT = 120
+# 流式响应总时长上限:timeout 只约束单次 socket 读,网关心跳字节按时到达时
+# iter_lines 可无限循环(2026-12-14 py-spy 现场实证)。健康 chunk 实测 30~90s;
+# 取 5×REQUEST_TIMEOUT,为 --ollama 慢硬件的合法慢流留余量。
+# shortcut: 600 是经验值,ollama 实测合法流超 600s 被误杀时改为随 max_tokens 缩放或加 CLI 开关
+STREAM_DEADLINE = 600
 # 可重试的 4xx:网关抖动/限流所致,稍后即恢复;其余 4xx 源于请求本身,重试无益。
 # 412 除「缺 User-Agent」这一固定成因外,也会因网关侧瞬时状态间歇出现(实测稍后重试即成功)
 RETRYABLE_STATUS = frozenset({408, 412, 429})
@@ -140,12 +145,15 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
     headers = {"User-Agent": "Index-Translate-Client/1.0"} if not ollama else {}
     last_error: Exception | None = None
     for attempt in range(RETRY_TIMES + 1):
+        start = monotonic()
         try:
             with requests.post(url, json=payload, headers=headers,
                                timeout=REQUEST_TIMEOUT, stream=True) as resp:
                 resp.raise_for_status()
                 parts = []
                 for raw in resp.iter_lines():
+                    if monotonic() - start > STREAM_DEADLINE:
+                        raise TranslateError(f"流式响应超时(总时长超过 {STREAM_DEADLINE}s)")
                     if not raw:
                         continue
                     line = raw.decode("utf-8", errors="replace").strip()

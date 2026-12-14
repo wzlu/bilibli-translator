@@ -133,6 +133,57 @@ class _FakeStatusResponse(_FakeResponse):
         raise requests.HTTPError(f"{self._status} Error", response=resp)
 
 
+class _TickingResponse(_FakeResponse):
+    """每吐一行把假时钟推进 step 秒:模拟被心跳续命的慢流。"""
+
+    def __init__(self, lines, clock, step):
+        super().__init__(lines)
+        self._clock, self._step = clock, step
+
+    def iter_lines(self):
+        for ln in self._lines:
+            self._clock[0] += self._step
+            yield ln.encode("utf-8")
+
+
+def test_stream_deadline_is_literal_value():
+    # 值钉死为字面量(不从实现派生):改常量必须同时改这里,这正是想要的摩擦
+    assert api.STREAM_DEADLINE == 600
+
+
+def test_translate_text_stream_deadline_exceeded(monkeypatch, sleep_calls):
+    # 心跳续命流:每次读都按时返回但总时长无界——2026-12-14 现场实证的 hang 根因。
+    # 超过 STREAM_DEADLINE 必须抛错并走既有重试轨道
+    clock = [0.0]
+    monkeypatch.setattr(api, "monotonic", lambda: clock[0])
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        # ": keepalive" 是 SSE 注释行,会被 data: 过滤器跳过——检查必须在过滤器之前
+        return _TickingResponse([": keepalive"] * 10, clock, 61)
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    with pytest.raises(api.TranslateError) as e:
+        api.translate_text("http://x/v1", "m", "p", 1024)
+    assert "流式响应超时" in str(e.value)
+    assert count["n"] == api.RETRY_TIMES + 1
+    assert sleep_calls == [api.RETRY_BACKOFF, api.RETRY_BACKOFF * 2]
+
+
+def test_translate_text_stream_at_deadline_not_raised(monkeypatch):
+    # 钉住比较符为「>」:总时长恰好等于 STREAM_DEADLINE 的慢流不误杀
+    clock = [0.0]
+    monkeypatch.setattr(api, "monotonic", lambda: clock[0])
+    step = api.STREAM_DEADLINE / 2  # 2 行 × 300s = 600s == 阈值
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        return _TickingResponse([_sse("好"), "data: [DONE]"], clock, step)
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    assert api.translate_text("http://x/v1", "m", "p", 1024) == "好"
+
+
 @pytest.fixture(autouse=True)
 def sleep_calls(monkeypatch):
     """重试退避不真等:记录 sleep 秒数供断言,避免拖慢测试套件。
