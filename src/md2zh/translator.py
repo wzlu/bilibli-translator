@@ -1,10 +1,11 @@
 """翻译编排:单文件全流程、修复循环、文件列表批量处理。"""
 
 import os
+import queue
 import sys
 import tempfile
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from md2zh import api, formats, ignore
@@ -37,10 +38,10 @@ MAX_TOKENS_CEILING = 16384
 # 整块送译使 prompt+预算达上限 2.2~2.9 倍 → invalid_request → 整文件退出 75。
 # shortcut: 12000 由网关实证总量折算而非直接标定;网关调整上限或换后端时需重新标定
 UNSENDABLE_LIMIT = 12000
-# 批量主线程等待的轮询周期:无超时 Event.wait 在 Windows 上是 INFINITE 内核等待,
-# Ctrl+C 的信号标志永远得不到检查(2026-12-14 py-spy 现场实证);带超时的等待
-# 以 ~50ms 切片轮询信号,可中断。0.5s 只是信号响应上界——FIRST_COMPLETED 由
-# done 回调即时唤醒,不给「完成即输出」增加延迟
+# 批量主线程的定时取件周期:带超时的 Queue.get / Event.wait 同属定时等待——
+# Windows 上以 ~50ms 切片轮询 Ctrl+C 信号,可中断;无超时等待是 INFINITE 内核
+# 等待,信号永远得不到检查(2026-12-14 py-spy 现场实证)。0.5s 只是信号响应
+# 上界;完成通知经 done-callback 入队,O(1) 即时,不给「完成即输出」增加延迟
 WAIT_POLL_INTERVAL = 0.5
 
 _stderr_lock = threading.Lock()
@@ -342,31 +343,39 @@ def run_batch(paths: list[str], *, force: bool, glossary: list[str],
                                    api_base=api_base, model=model, repair=repair,
                                    ollama=ollama, fmt=fmt, cancel=cancel): p
                    for p in todo}
-        # 带超时的轮询而非 as_completed:Windows 上只有带超时等待能收到 Ctrl+C
-        # (见 WAIT_POLL_INTERVAL);完成即输出的乱序语义不变
-        pending = set(futures)
-        while pending:
-            done, pending = wait(pending, timeout=WAIT_POLL_INTERVAL,
-                                 return_when=FIRST_COMPLETED)
-            for fut in done:
-                p = futures[fut]
-                try:
-                    result = fut.result()
-                except Exception as e:
-                    # 未知回归兜底:单文件异常不拖垮批量,计入失败继续;
-                    # KeyboardInterrupt 是 BaseException,不在此列,走外层处理
-                    _warn(f"md2zh: 失败 {p}: {e}")
-                    failed += 1
-                    continue
-                if result.status == "ok":
-                    print(result.detail, flush=True)
-                    ok += 1
-                elif result.status == "skipped":
-                    _warn(f"md2zh: 跳过 {p}: {result.detail}")
-                    skipped += 1
-                else:
-                    _warn(f"md2zh: 失败 {p}: {result.detail}")
-                    failed += 1
+        # O(1) 完成通知:done-callback 入队,主线程定时取件。不用 wait() 轮询——
+        # 它每轮全量扫描所有 pending future(实测 100 万 futures ≈0.61s/轮,
+        # 扫描期间持有全部 future 条件锁、阻塞 worker 的 set_result),海量待决下
+        # 主线程 O(N²) 持续付费;定时 Queue.get 与定时 wait 同属可中断的定时等待,
+        # Windows Ctrl+C 可达性一致,「完成即输出」乱序语义不变
+        done_q: queue.Queue = queue.Queue()
+        for fut in futures:
+            fut.add_done_callback(done_q.put)
+        remaining = len(futures)
+        while remaining:
+            try:
+                fut = done_q.get(timeout=WAIT_POLL_INTERVAL)
+            except queue.Empty:
+                continue  # 定时取空 = 一次信号检查点,继续等待
+            remaining -= 1
+            p = futures[fut]
+            try:
+                result = fut.result()
+            except Exception as e:
+                # 未知回归兜底:单文件异常不拖垮批量,计入失败继续;
+                # KeyboardInterrupt 是 BaseException,不在此列,走外层处理
+                _warn(f"md2zh: 失败 {p}: {e}")
+                failed += 1
+                continue
+            if result.status == "ok":
+                print(result.detail, flush=True)
+                ok += 1
+            elif result.status == "skipped":
+                _warn(f"md2zh: 跳过 {p}: {result.detail}")
+                skipped += 1
+            else:
+                _warn(f"md2zh: 失败 {p}: {result.detail}")
+                failed += 1
     except BaseException:
         # 任意基类异常(KeyboardInterrupt / 下游管道关闭等):先置位取消令牌让
         # 在飞 worker 秒级收尾,再取消未启动任务、不等待;解释器退出时的
