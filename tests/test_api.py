@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from md2zh import api
@@ -182,6 +184,75 @@ def test_translate_text_stream_at_deadline_not_raised(monkeypatch):
 
     monkeypatch.setattr(api.requests, "post", fake_post)
     assert api.translate_text("http://x/v1", "m", "p", 1024) == "好"
+
+
+def test_translate_text_cancel_before_attempt_makes_no_request(monkeypatch, sleep_calls):
+    # cancel 已置位:不发请求、不重试、不退避
+    cancel = threading.Event()
+    cancel.set()
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        return _FakeResponse([_sse("好"), "data: [DONE]"])
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    with pytest.raises(api.TranslateError) as e:
+        api.translate_text("http://x/v1", "m", "p", 1024, cancel=cancel)
+    assert "已取消" in str(e.value)
+    assert count["n"] == 0
+    assert sleep_calls == []
+
+
+class _CancelMidwayResponse(_FakeResponse):
+    """吐完第一行后置位 cancel:模拟主线程在流中途按下 Ctrl+C。"""
+
+    def __init__(self, lines, cancel):
+        super().__init__(lines)
+        self._cancel = cancel
+
+    def iter_lines(self):
+        it = super().iter_lines()
+        yield next(it)
+        self._cancel.set()
+        yield from it
+
+
+def test_translate_text_cancel_midstream_no_retry(monkeypatch, sleep_calls):
+    cancel = threading.Event()
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        return _CancelMidwayResponse(
+            [_sse("部分"), _sse("后续"), "data: [DONE]"], cancel)
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    with pytest.raises(api.TranslateError) as e:
+        api.translate_text("http://x/v1", "m", "p", 1024, cancel=cancel)
+    assert "已取消" in str(e.value)
+    assert count["n"] == 1        # 不重试
+    assert sleep_calls == []      # 不退避
+
+
+def test_translate_text_cancel_with_network_error_exits_as_translate_error(
+        monkeypatch, sleep_calls):
+    # 网络错误与取消同刻发生:必须包装为 TranslateError 短路——裸 ConnectionError
+    # 会穿透 translate_file 的 except 面,单文件模式打 Python 堆栈
+    cancel = threading.Event()
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        cancel.set()
+        raise requests.ConnectionError("网络错误")
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    with pytest.raises(api.TranslateError) as e:
+        api.translate_text("http://x/v1", "m", "p", 1024, cancel=cancel)
+    assert "已取消" in str(e.value)
+    assert count["n"] == 1
+    assert sleep_calls == []
 
 
 @pytest.fixture(autouse=True)

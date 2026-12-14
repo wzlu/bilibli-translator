@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import threading
 from time import monotonic, sleep
 
 import requests
@@ -123,12 +124,14 @@ def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = ""
 
 
 def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
-                   ollama: bool = False) -> str:
+                   ollama: bool = False,
+                   cancel: threading.Event | None = None) -> str:
     """流式调用 chat/completions,失败自动重试,重试耗尽抛 TranslateError。
 
     采用流式请求规避非流式长文本的网关 504 超时(见 references/call_api.py)。
     ollama=True 走本地 OpenAI 兼容端点:省略 B 站特有的 chat_template_kwargs,
     网关 412 的 User-Agent 要求不适用。
+    cancel 置位时协作取消:立即抛 TranslateError("已取消"),不重试、不退避。
     """
     url = f"{api_base.rstrip('/')}/chat/completions"
     payload = {
@@ -145,6 +148,8 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
     headers = {"User-Agent": "Index-Translate-Client/1.0"} if not ollama else {}
     last_error: Exception | None = None
     for attempt in range(RETRY_TIMES + 1):
+        if cancel is not None and cancel.is_set():
+            raise TranslateError("已取消")
         start = monotonic()
         try:
             with requests.post(url, json=payload, headers=headers,
@@ -152,6 +157,8 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
                 resp.raise_for_status()
                 parts = []
                 for raw in resp.iter_lines():
+                    if cancel is not None and cancel.is_set():
+                        raise TranslateError("已取消")
                     if monotonic() - start > STREAM_DEADLINE:
                         raise TranslateError(f"流式响应超时(总时长超过 {STREAM_DEADLINE}s)")
                     if not raw:
@@ -189,6 +196,9 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
                     raise TranslateError("API 返回空结果")
                 return text.strip()
         except requests.HTTPError as e:
+            # 取消优先于状态码分类:中断时立即短路,不重试、不退避
+            if cancel is not None and cancel.is_set():
+                raise TranslateError("已取消") from e
             # 须排在 RequestException 之前(HTTPError 是其子类)。
             # 非可重试的 4xx 源于请求本身,立即失败:退避只会把必然失败拖得更慢
             status = e.response.status_code if e.response is not None else 0
@@ -196,6 +206,10 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
                 raise TranslateError(str(e)) from e
             last_error = e
         except (requests.RequestException, TranslateError) as e:
+            # 包装成 TranslateError 短路:裸网络异常会穿透 translate_file 的
+            # except 面(单文件模式打 Python 堆栈)
+            if cancel is not None and cancel.is_set():
+                raise TranslateError("已取消") from e
             last_error = e
         if attempt < RETRY_TIMES:
             # 指数退避:瞬时故障(网关抖动/限流/间歇 412)需要时间消退,
