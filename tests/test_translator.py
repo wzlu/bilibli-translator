@@ -1,3 +1,4 @@
+import _thread
 import io
 import os
 import sys
@@ -621,7 +622,8 @@ def test_run_batch_existing_translation_not_submitted(monkeypatch, tmp_path):
     fresh.write_text("# Hi", encoding="utf-8")
     submitted: list[str] = []
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         submitted.append(src_path)
         return translator.TranslateResult("ok", src_path + "_zh")
 
@@ -647,7 +649,8 @@ def test_run_batch_duplicate_entries_translated_once(monkeypatch, tmp_path, caps
     p.write_text("# Hi", encoding="utf-8")
     submitted: list[str] = []
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         submitted.append(src_path)
         return translator.TranslateResult("ok", src_path + "_zh")
 
@@ -689,7 +692,8 @@ def test_run_batch_skip_warn_precedes_workers(monkeypatch, tmp_path):
         order.append(("warn", msg))
         real_warn(msg)
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         order.append(("translate", src_path))
         return translator.TranslateResult("ok", src_path + "_zh")
 
@@ -866,7 +870,8 @@ def test_run_batch_parallel_submits_all(monkeypatch, capsys):
     started: list[str] = []
     gate = threading.Event()
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         started.append(src_path)
         gate.wait()
         return translator.TranslateResult("ok", src_path + "_zh")
@@ -896,7 +901,8 @@ def test_run_batch_parallel_submits_all(monkeypatch, capsys):
 
 def test_run_batch_completed_first_printed_first(monkeypatch, capsys):
     # 慢文件先提交、快文件后提交:完成即输出,快文件路径先出现(乱序)
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         time.sleep(0.5 if src_path.endswith("slow.md") else 0.05)
         return translator.TranslateResult("ok", src_path + "_zh")
 
@@ -926,7 +932,8 @@ def test_run_batch_ignored_not_submitted(monkeypatch, tmp_path, capsys):
 
 def test_run_batch_unexpected_error_continues(monkeypatch, capsys):
     # 未知异常兜底:计入失败并继续处理其余文件
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         if src_path == "bad.md":
             raise RuntimeError("模拟未知回归")
         return translator.TranslateResult("ok", src_path + "_zh")
@@ -942,7 +949,8 @@ def test_run_batch_unexpected_error_continues(monkeypatch, capsys):
 
 def test_run_batch_keyboard_interrupt_reraises(monkeypatch):
     # 中断从 fut.result() 传出后经外层 shutdown 不等待关停并重新抛出
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(translator, "translate_file", fake)
@@ -990,7 +998,8 @@ def test_run_batch_keyboard_interrupt_does_not_wait(monkeypatch):
     release = threading.Event()
     ki_raised = threading.Event()
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         if src_path == "first.md":
             # 等第二个任务进入运行态再抛 KI,消除取队竞态:确保中断时确有运行中任务
             task2_running.wait(5)
@@ -1073,7 +1082,7 @@ def test_run_batch_stderr_goes_through_warn(monkeypatch):
         seen.append(message)
 
     def fake_translate(src_path, *, force, glossary, api_base, model, repair, ollama=False,
-                       fmt=None):
+                       fmt=None, cancel=None):
         return translator.TranslateResult("failed", "模拟失败", translator.EX_TEMPFAIL)
 
     monkeypatch.setattr(translator, "_warn", fake_warn)
@@ -1100,7 +1109,7 @@ def test_run_batch_stderr_routes_all_branches(monkeypatch, tmp_path):
     matcher = ignore.load_ignore(str(ti))
 
     def fake_translate(src_path, *, force, glossary, api_base, model, repair, ollama=False,
-                       fmt=None):
+                       fmt=None, cancel=None):
         if src_path == "skip.md":
             return translator.TranslateResult("skipped", "译文已存在", 0)
         if src_path == "boom.md":
@@ -1129,7 +1138,8 @@ def test_run_batch_broken_pipe_cancels_pending(monkeypatch):
         def flush(self):
             pass
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         started.append(src_path)
         if src_path != "f1.md":
             release.wait(10)  # f2/f3 被取消则永不执行;未取消则阻塞于此
@@ -1199,7 +1209,8 @@ def test_run_batch_threads_ollama_to_translate_file(monkeypatch, capsys):
     # run_batch 把 ollama 透传给 translate_file;线程池行为不受标志影响
     calls = []
 
-    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None):
+    def fake(src_path, *, force, glossary, api_base, model, repair, ollama=False, fmt=None,
+             cancel=None):
         calls.append(ollama)
         return translator.TranslateResult("ok", src_path + "_zh")
 
@@ -1381,3 +1392,41 @@ def test_translate_file_cancel_writes_no_partial_zh(monkeypatch, tmp_path):
     assert result.status == "failed"
     assert result.exit_code == translator.EX_TEMPFAIL
     assert not (tmp_path / "A_zh.md").exists()
+
+
+def test_run_batch_ctrl_c_reaches_main_and_cancels_workers(monkeypatch):
+    # 现场实证:无超时 as_completed 等待使 Ctrl+C 在 Windows 上结构性无法送达。
+    # 换带超时轮询后:interrupt_main 模拟的 Ctrl+C 在主线程等待期间送达 →
+    # cancel 置位 → 在飞 worker 秒级收尾 → KI 重抛
+    started = threading.Event()
+    cancelled_seen = threading.Event()
+    marks: dict[str, float] = {}
+
+    def fake(src_path, *, force, glossary, api_base, model, repair,
+             ollama=False, fmt=None, cancel=None):
+        assert cancel is not None, "run_batch 未向 worker 透传 cancel"
+        started.set()
+        if not cancel.wait(10):
+            raise AssertionError("cancel 未在 10s 内置位(worker 无法快速收尾)")
+        marks["cancel_seen"] = time.monotonic()
+        cancelled_seen.set()
+        raise api.TranslateError("已取消")
+
+    monkeypatch.setattr(translator, "translate_file", fake)
+
+    def interrupter():
+        assert started.wait(5), "worker 未启动"
+        time.sleep(0.1)                      # 确保主线程已进入轮询等待
+        marks["interrupt"] = time.monotonic()
+        _thread.interrupt_main()
+
+    t = threading.Thread(target=interrupter, daemon=True)
+    t.start()
+    with pytest.raises(KeyboardInterrupt):
+        translator.run_batch(["a.md"], force=False, glossary=[],
+                             api_base="http://x", model="m", max_threads=2)
+    assert cancelled_seen.wait(5), "KI 后 cancel 未联动置位"
+    t.join(5)
+    assert not t.is_alive()
+    # 中断送达 → cancel 置位 → worker 感知,全链路应在轮询周期 0.5s 的 4 倍余量内
+    assert marks["cancel_seen"] - marks["interrupt"] < 2.0
