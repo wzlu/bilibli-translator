@@ -8,5 +8,6 @@ build/
 .superpowers/
 .translateignore
 .serena/
+graphify-out/
 untranslated_*.txt
 data/*_zh.*
