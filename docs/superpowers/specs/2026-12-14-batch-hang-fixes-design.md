@@ -20,7 +20,7 @@
 ## 目标(三修复)
 
 1. **流总时长上限(api.py)**:`translate_text` 每次尝试记 `time.monotonic()` 起点,`iter_lines` 循环逐行检查,超过 `STREAM_DEADLINE = 600` 抛 `TranslateError("流式响应超时")` → 走既有重试轨道。`api.py` 增加 `from time import monotonic`(与既有 `sleep` 同款,便于按模块属性打桩)。
-2. **批量等待可中断(translator.py run_batch)**:`as_completed(futures)` 换成 `concurrent.futures.wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)` 轮询循环。「完成即乱序输出」语义不变(至多晚 0.5s 被注意);Windows 上恢复 Ctrl+C 送达。
+2. **批量等待可中断(translator.py run_batch)**:`as_completed(futures)` 换成 `concurrent.futures.wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)` 轮询循环。「完成即乱序输出」语义不变(至多晚 0.5s 被注意);Windows 上恢复 Ctrl+C 送达。(**2026-12-14 终审修复波回填**:初版按此实现,实测 `wait()` 每轮全量扫描所有 pending future——100 万 futures 单轮 ≈0.61s、扫描期间持有全部 future 条件锁阻塞 worker 的 set_result,海量待决下主线程 O(N²) 持续付费;终版改为 done-callback 入队 + `Queue.get(timeout=WAIT_POLL_INTERVAL=0.5)` 定时取件——同为可中断的定时等待,每完成 O(1),中断/乱序/汇总语义经既有测试原样复验。)
 3. **取消令牌贯穿**:`run_batch` 创建 `threading.Event`,经关键字参数 `cancel=None` 贯穿 `translate_file → _translate_document → _translate_long/_translate_chunk/_repair/_translate_frontmatter → api.translate_text`。`except BaseException` 分支**先 `cancel.set()` 再 `shutdown(wait=False, cancel_futures=True)`**。检查点:流循环逐行、重试尝试之间、`_translate_long` chunk 之间。命中抛 `TranslateError("已取消")`;`translate_text` 的 except 分支检测到 cancel 已置位则**直接重抛,不重试、不退避**。被取消文件走 failed 路径 → **不写盘半成品译文**,重跑天然增量续传。单文件/stdin 模式 `cancel=None`,所有检查 no-op,行为逐字节不变。
 
 Ctrl+C 全链路:信号送达(修复2)→ `cancel.set` → 在飞 worker 秒级收尾(修复3)→ `_python_exit` join 快速完成 → 退出 130;178 万条待处理队列由既有 `cancel_futures=True` 清空。

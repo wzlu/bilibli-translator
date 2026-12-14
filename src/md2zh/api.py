@@ -28,6 +28,8 @@ REQUEST_TIMEOUT = 120
 # iter_lines 可无限循环(2026-12-14 py-spy 现场实证)。健康 chunk 实测 30~90s;
 # 取 5×REQUEST_TIMEOUT,为 --ollama 慢硬件的合法慢流留余量。
 # shortcut: 600 是经验值,ollama 实测合法流超 600s 被误杀时改为随 max_tokens 缩放或加 CLI 开关
+# shortcut: 检查为行粒度——对端只滴字节不给换行时读超时不断重置而生成器不 yield,
+# 本检查不触发;真实网关出现该形态时改用 iter_content 手工累计
 STREAM_DEADLINE = 600
 # 可重试的 4xx:网关抖动/限流所致,稍后即恢复;其余 4xx 源于请求本身,重试无益。
 # 412 除「缺 User-Agent」这一固定成因外,也会因网关侧瞬时状态间歇出现(实测稍后重试即成功)
