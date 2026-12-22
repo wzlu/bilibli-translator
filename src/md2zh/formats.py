@@ -1,5 +1,6 @@
 """格式注册表:各文本格式适配器的统一入口,翻译管线按此分派。"""
 
+import os
 from dataclasses import dataclass
 from typing import Callable
 
@@ -12,7 +13,6 @@ Validator = Callable[[str, str], list[str]]
 class Format:
     """一种文本格式的适配面:保护/还原/分段/校验/提示词约束。"""
 
-    name: str
     extensions: tuple[str, ...]
     split_frontmatter: Callable[[str], tuple[str | None, str]]
     protect: Callable[[str], tuple[str, dict[str, str]]]
@@ -24,7 +24,6 @@ class Format:
 
 FORMATS: dict[str, Format] = {
     "md": Format(
-        name="md",
         extensions=(".md", ".markdown"),
         split_frontmatter=markdown.split_frontmatter,
         protect=markdown.protect_code_blocks,
@@ -34,7 +33,6 @@ FORMATS: dict[str, Format] = {
         constraints=markdown.CONSTRAINTS,
     ),
     "html": Format(
-        name="html",
         extensions=(".html", ".htm"),
         split_frontmatter=html.split_frontmatter,
         protect=html.protect,
@@ -44,7 +42,6 @@ FORMATS: dict[str, Format] = {
         constraints=html.CONSTRAINTS,
     ),
     "txt": Format(
-        name="txt",
         extensions=(".txt",),
         split_frontmatter=txt.split_frontmatter,
         protect=txt.protect,
@@ -63,8 +60,8 @@ def get_format(name: str) -> Format:
 
 def infer_format(path: str) -> str:
     """按扩展名(小写)推断格式;未知扩展名回落 md(向后兼容)。"""
-    ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    ext = os.path.splitext(path)[1].lower()
     for key, fmt in FORMATS.items():
-        if "." + ext in fmt.extensions:
+        if ext in fmt.extensions:
             return key
     return "md"

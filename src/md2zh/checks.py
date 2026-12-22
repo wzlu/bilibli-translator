@@ -2,8 +2,10 @@
 
 import re
 
+from md2zh import markdown
+
 _LINK_RE = re.compile(r"\[[^\]\n]*\]\([^)\n]*\)")
-_PLACEHOLDER_RE = re.compile(r"@@@[A-Z]+_\d+@@@")
+_PLACEHOLDER_RE = markdown.PLACEHOLDER_TOKEN_RE
 
 
 def check_links(src: str, dst: str) -> list[str]:
@@ -36,11 +38,11 @@ def check_tables(src: str, dst: str) -> list[str]:
 
 def check_placeholders(src: str, dst: str) -> list[str]:
     """所有占位符必须原样出现在译文中。"""
-    src_ph = sorted(_PLACEHOLDER_RE.findall(src))
-    dst_ph = sorted(_PLACEHOLDER_RE.findall(dst))
+    src_ph = set(_PLACEHOLDER_RE.findall(src))
+    dst_ph = set(_PLACEHOLDER_RE.findall(dst))
     problems = []
-    missing = sorted(set(src_ph) - set(dst_ph))
-    extra = sorted(set(dst_ph) - set(src_ph))
+    missing = sorted(src_ph - dst_ph)
+    extra = sorted(dst_ph - src_ph)
     if missing:
         problems.append(f"占位符丢失: {missing}")
     if extra:
@@ -56,6 +58,8 @@ def check_html_text(src: str, dst: str) -> list[str]:
     """
     problems = []
     for ch in "<&":
-        if dst.count(ch) > src.count(ch):
-            problems.append(f"译文裸 '{ch}' 数量超过原文(原文 {src.count(ch)} 个,译文 {dst.count(ch)} 个)")
+        src_count = src.count(ch)
+        dst_count = dst.count(ch)
+        if dst_count > src_count:
+            problems.append(f"译文裸 '{ch}' 数量超过原文(原文 {src_count} 个,译文 {dst_count} 个)")
     return problems

@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from md2zh import api, formats, ignore
+from md2zh import api, formats, ignore, markdown
 
 # 退出码契约(规格 §8),全 CLI 唯一出处
 EX_OK = 0
@@ -66,6 +66,26 @@ def _zh_path(src_path: str) -> str:
     return f"{stem}_zh{ext}"
 
 
+def _resolve_format(fmt: formats.Format | None) -> formats.Format:
+    """缺省格式回落 markdown。"""
+    return fmt if fmt is not None else formats.get_format("md")
+
+
+def _normalize_newlines(text: str) -> str:
+    """统一为 LF。"""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _source_prefix(source: str) -> str:
+    return f"{source}: " if source else ""
+
+
+def _subset_mapping(text: str, mapping: dict[str, str]) -> dict[str, str]:
+    """仅保留段内出现的占位符:避免每段全量扫描文档级 mapping。"""
+    return {ph: mapping[ph] for ph in set(markdown.PLACEHOLDER_TOKEN_RE.findall(text))
+            if ph in mapping}
+
+
 def _atomic_write(path: str, content: str, newline: str = "\n") -> None:
     """同目录临时文件写入后原子替换,失败时清理临时文件。
 
@@ -93,18 +113,21 @@ def translate_file(src_path: str, *, force: bool, glossary: list[str],
     fmt 缺省按扩展名推断(未知扩展名回落 md);显式指定时覆盖推断。
     """
     fmt_obj = formats.get_format(fmt or formats.infer_format(src_path))
-    if not os.path.isfile(src_path):
-        return TranslateResult("failed", "文件不存在", EX_NOINPUT)
-    dst_path = _zh_path(src_path)
-    if os.path.exists(dst_path) and not force:
-        return TranslateResult("skipped", "译文已存在(使用 --force 覆盖)")
     try:
         # newline="" 关闭读取期行尾翻译,保留源文件行尾风格供检测;内部管线随后统一为 LF
         with open(src_path, encoding="utf-8-sig", newline="") as f:
             text = f.read()
+    except (FileNotFoundError, IsADirectoryError):
+        return TranslateResult("failed", "文件不存在", EX_NOINPUT)
+    except UnicodeDecodeError as e:
+        return TranslateResult("failed", f"源文件不是 UTF-8 编码: {e}", EX_DATAERR)
+    dst_path = _zh_path(src_path)
+    if os.path.exists(dst_path) and not force:
+        return TranslateResult("skipped", "译文已存在(使用 --force 覆盖)")
+    try:
         # 保持源文件行尾风格:CRLF 源输出 CRLF,LF 源输出 LF
         newline = "\r\n" if "\r\n" in text else "\n"
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = _normalize_newlines(text)
         translated = _translate_document(text, glossary, api_base, model,
                                          fmt=fmt_obj, source=src_path,
                                          repair=repair, ollama=ollama,
@@ -124,8 +147,7 @@ def _translate_document(text: str, glossary: list[str], api_base: str, model: st
                         repair: int = 0, ollama: bool = False,
                         cancel: threading.Event | None = None) -> str:
     """文档级翻译:frontmatter 独立翻译(超过 SINGLE_CALL_LIMIT 则原样保留),正文按单次/分段策略处理。"""
-    if fmt is None:
-        fmt = formats.get_format("md")
+    fmt = _resolve_format(fmt)
     fm, rest = fmt.split_frontmatter(text)
     protected, mapping = fmt.protect(rest)
 
@@ -138,8 +160,7 @@ def _translate_document(text: str, glossary: list[str], api_base: str, model: st
         # frontmatter 路径无校验网,分段翻译会撕碎 YAML 结构/正则/模板表达式且损坏不可检测
         # shortcut: 阈值复用 SINGLE_CALL_LIMIT(即 8192 预算不截断的上界),未按网关 token
         # 总量单独标定;巨型 frontmatter 中确有人读散文需要翻译时,再引入 YAML 感知的分段
-        prefix = f"{source}: " if source else ""
-        _warn(f"md2zh: 警告: {prefix}frontmatter 过长({len(fm)} 字符),原样保留不翻译")
+        _warn(f"md2zh: 警告: {_source_prefix(source)}frontmatter 过长({len(fm)} 字符),原样保留不翻译")
         head = fm
     else:
         head = _translate_frontmatter(fm, glossary, api_base, model, ollama=ollama,
@@ -162,8 +183,7 @@ def _translate_document(text: str, glossary: list[str], api_base: str, model: st
 
 def _check_block(src: str, dst: str, fmt: formats.Format | None = None) -> list[str]:
     """块级校验汇总:按格式取校验器(链接/表格为 md 专有)。"""
-    if fmt is None:
-        fmt = formats.get_format("md")
+    fmt = _resolve_format(fmt)
     problems: list[str] = []
     for fn in fmt.validators:
         problems.extend(fn(src, dst))
@@ -188,7 +208,7 @@ def _repair(make_prompt, check, *, api_base: str, model: str,
     retries 为校验失败后的重译次数(0 表示不重译);校验只决定是否重试,
     不回退原文——损坏块以译文形态写出,由警告提示(信任模型取舍)。
     """
-    prefix = f"{source}: " if source else ""
+    prefix = _source_prefix(source)
     problems: list[str] = []
     dst = ""
     for attempt in range(retries + 1):
@@ -212,8 +232,7 @@ def _translate_chunk(src: str, glossary: list[str], api_base: str, model: str,
                      fmt: formats.Format | None = None,
                      cancel: threading.Event | None = None) -> str:
     """翻译一段文本:校验失败按 repair 可选重译,始终采用译文。"""
-    if fmt is None:
-        fmt = formats.get_format("md")
+    fmt = _resolve_format(fmt)
     dst = _repair(
         make_prompt=lambda fix: api.build_prompt(src, glossary, fix_notes=fix,
                                                  context=context,
@@ -236,8 +255,7 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
     上下文发送前还原占位符:占位符令牌不进入 API 请求,防止模型把
     上一块的占位符带入输出而触发「未知占位符」校验失败。
     """
-    if fmt is None:
-        fmt = formats.get_format("md")
+    fmt = _resolve_format(fmt)
     parts: list[str] = []
     prev_context = ""
     half = CONTEXT_TAIL // 2
@@ -249,8 +267,7 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
             # 无空白切点的超大块:整块送译必被网关按总量拒绝(见 UNSENDABLE_LIMIT),
             # 原样保留不译。prev_context 不更新——机器数据的尾部对术语延续无用,
             # 沿用上一次真实译文的上下文比塞 800 字符压缩 JSON 更省 prompt
-            prefix = f"{source}: " if source else ""
-            _warn(f"md2zh: 警告: {prefix}块过长且无空白切点({len(chunk)} 字符),"
+            _warn(f"md2zh: 警告: {_source_prefix(source)}块过长且无空白切点({len(chunk)} 字符),"
                   f"原样保留不翻译")
             parts.append(chunk)
             continue
@@ -264,8 +281,8 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
         parts.append(translated)
         # 前段上下文:上一段(原文+译文)尾部,先还原占位符再切尾部——
         # 上下文与文件原文同形,且不可能切出半截占位符令牌
-        src_tail = fmt.restore(chunk, mapping)[-half:]
-        dst_tail = fmt.restore(translated, mapping)[-half:]
+        src_tail = fmt.restore(chunk, _subset_mapping(chunk, mapping))[-half:]
+        dst_tail = fmt.restore(translated, _subset_mapping(translated, mapping))[-half:]
         prev_context = f"原文: {src_tail}\n译文: {dst_tail}"
     return "".join(parts)
 
@@ -326,7 +343,6 @@ def run_batch(paths: list[str], *, force: bool, glossary: list[str],
     ok = skipped = ignored = failed = 0
     todo: list[str] = []
     for p in paths:
-        # 前置判断顺序:译文已存在(非 force)→ 忽略列表 → 提交线程池
         if not force and os.path.exists(_zh_path(p)):
             _warn(f"md2zh: 跳过 {p}: 译文已存在(使用 --force 覆盖)")
             skipped += 1
@@ -399,7 +415,7 @@ def run_stdin(*, glossary: list[str], api_base: str, model: str, repair: int = 0
         return EX_DATAERR if isinstance(e, UnicodeDecodeError) else EX_IOERR
     if not text.strip():
         return EX_OK  # 空输入不调用 API
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _normalize_newlines(text)
     try:
         translated = _translate_document(text, glossary, api_base, model,
                                          fmt=formats.get_format(fmt), source="<stdin>",

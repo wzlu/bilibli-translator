@@ -19,7 +19,7 @@ _ENTITIES = html.entities.html5
 _ENTITIES_NO_SEMI = frozenset(k for k in _ENTITIES if not k.endswith(";"))
 _RAW_TEXT_TAGS = frozenset({"script", "style", "pre", "code"})
 # 分段切分点:占位符令牌边界或空行
-_TOKEN_OR_BLANK_RE = re.compile(r"(@@@[A-Z]+_\d+@@@|\n[ \t]*\n)")
+_TOKEN_OR_BLANK_RE = re.compile(rf"({markdown.PLACEHOLDER_TOKEN_RE.pattern}|\n[ \t]*\n)")
 
 
 def split_frontmatter(text: str) -> tuple[None, str]:
@@ -150,12 +150,7 @@ def chunk_text(text: str, max_chars: int = 3000) -> list[str]:
     minified HTML 无换行时靠令牌边界分段;还原在文档级全局拼回,
     跨块标签配对无影响。
     """
-    parts = _TOKEN_OR_BLANK_RE.split(text)
-    blocks: list[str] = []
-    for i in range(0, len(parts), 2):
-        para = parts[i]
-        sep = parts[i + 1] if i + 1 < len(parts) else ""
-        blocks.append(para + sep)
+    blocks = markdown.split_by_regex(_TOKEN_OR_BLANK_RE, text)
     return markdown.pack_blocks(blocks, max_chars)
 
 

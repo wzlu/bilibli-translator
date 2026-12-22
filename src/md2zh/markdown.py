@@ -2,12 +2,15 @@
 
 import re
 
-# 每次请求携带的 markdown 格式约束(自 api.py 迁移,文案逐字不变)
+# 每次请求携带的 markdown 格式约束
 CONSTRAINTS = (
     "严格保留 markdown 语法结构,全部格式标记与链接结构原样保留,仅翻译文字内容。",
     "不得翻译或修改 @@@...@@@ 占位符。",
     "表格保持行数与列数,分隔行保持。",
 )
+
+# 占位符令牌语法:保护/还原/校验共用
+PLACEHOLDER_TOKEN_RE = re.compile(r"@@@[A-Z]+_\d+@@@")
 
 
 def split_frontmatter(text: str) -> tuple[str | None, str]:
@@ -21,7 +24,6 @@ def split_frontmatter(text: str) -> tuple[str | None, str]:
     lines = text.splitlines(keepends=True)
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
-            # 闭合行之前至少一行含 ":",才认定为 frontmatter
             if any(":" in ln for ln in lines[1:i]):
                 cut = sum(len(ln) for ln in lines[: i + 1])
                 return text[:cut], text[cut:]
@@ -133,15 +135,16 @@ _TABLE_LIST_RE = re.compile(r"^\s*(\||[-*+]|\d+\.)\s+")
 FORCE_SPLIT_LIMIT = 6000
 
 
+def split_by_regex(pattern: str | re.Pattern, text: str) -> list[str]:
+    """按带捕获组的分隔符正则切分,分隔符并入前段。"""
+    parts = re.split(pattern, text)
+    return [parts[i] + (parts[i + 1] if i + 1 < len(parts) else "")
+            for i in range(0, len(parts), 2)]
+
+
 def split_blank_lines(text: str) -> list[str]:
     """按空行切分并保留分隔符(分隔符并入前段)。"""
-    parts = re.split(r"(\n[ \t]*\n)", text)
-    blocks: list[str] = []
-    for i in range(0, len(parts), 2):
-        para = parts[i]
-        sep = parts[i + 1] if i + 1 < len(parts) else ""
-        blocks.append(para + sep)
-    return blocks
+    return split_by_regex(r"(\n[ \t]*\n)", text)
 
 
 def _split_oversized(block: str) -> list[str]:

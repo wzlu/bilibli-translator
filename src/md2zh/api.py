@@ -48,13 +48,13 @@ def load_glossary(path: str | None) -> list[str]:
     """
     explicit = path is not None
     target = path if explicit else DEFAULT_GLOSSARY
-    if not os.path.isfile(target):
-        if explicit:
-            raise FileNotFoundError(f"术语表文件不存在: {target}")
-        return []
     try:
         with open(target, encoding="utf-8") as f:
             data = json.load(f)
+    except (FileNotFoundError, IsADirectoryError):
+        if explicit:
+            raise FileNotFoundError(f"术语表文件不存在: {target}")
+        return []
     except (json.JSONDecodeError, OSError) as e:
         if explicit:
             raise ValueError(f"术语表文件格式错误: {target}: {e}") from e
@@ -79,6 +79,15 @@ def _append_requirements(constraints: list[str], glossary: list[str], fix_notes:
         constraints.append(f"【硬性要求】上次翻译存在以下问题,请修正: {fix_notes}")
 
 
+def _render_prompt(text: str, intro: str, constraints: list[str]) -> str:
+    """提示词公共骨架:导语 +【源文】+ 编号约束 + 输出独占指令。"""
+    req_lines = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(constraints))
+    return (
+        f"{intro}\n\n【源文】\n{text.strip()}\n\n"
+        f"【约束要求】\n{req_lines}\n\n{_OUTPUT_ONLY}"
+    )
+
+
 def build_prompt(text: str, glossary: list[str], fix_notes: str = "", context: str = "",
                  constraints: list[str] | None = None) -> str:
     """构建翻译提示词:【源文】+【约束要求】(格式约束+术语表+修复说明)。
@@ -88,23 +97,12 @@ def build_prompt(text: str, glossary: list[str], fix_notes: str = "", context: s
     """
     constraints = list(constraints) if constraints is not None else list(markdown.CONSTRAINTS)
     _append_requirements(constraints, glossary, fix_notes)
+    intro = "请将以下文本翻译为中文,并且严格遵循所有约束要求。"
     if context:
         # 上下文仅供术语参考:硬性禁止输出上下文内容,防止模型把参考段带入译文
         constraints.append("【硬性要求】输出仅包含【源文】的译文,不得翻译或输出【上下文参考】中的任何内容。")
-    req_lines = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(constraints))
-    parts = ["请将以下文本翻译为中文,并且严格遵循所有约束要求。", ""]
-    if context:
-        parts += ["【上下文参考】(仅供术语一致参考,不要翻译本段)", context, ""]
-    parts += [
-        "【源文】",
-        text.strip(),
-        "",
-        "【约束要求】",
-        req_lines,
-        "",
-        _OUTPUT_ONLY,
-    ]
-    return "\n".join(parts)
+        intro += f"\n\n【上下文参考】(仅供术语一致参考,不要翻译本段)\n{context}"
+    return _render_prompt(text, intro, constraints)
 
 
 def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = "") -> str:
@@ -116,13 +114,8 @@ def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = ""
         "链接 [显示文本](url) 只翻译显示文本,url 原样保留。",
     ]
     _append_requirements(constraints, glossary, fix_notes)
-    req_lines = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(constraints))
-    return (
-        "请将以下 YAML frontmatter 翻译为中文,并且严格遵循所有约束要求。\n\n"
-        f"【源文】\n{text.strip()}\n\n"
-        f"【约束要求】\n{req_lines}\n\n"
-        f"{_OUTPUT_ONLY}"
-    )
+    return _render_prompt(text, "请将以下 YAML frontmatter 翻译为中文,并且严格遵循所有约束要求。",
+                          constraints)
 
 
 def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,

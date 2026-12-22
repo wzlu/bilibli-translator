@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
                     return translator.EX_DATAERR
                 print(f"md2zh: 错误: 无法读取文件列表 {args.filelist}: {e}", file=sys.stderr)
                 return translator.EX_NOINPUT
-            matcher = ignore.load_ignore()  # 自动读取当前目录 .translateignore
+            matcher = ignore.load_ignore()
             return translator.run_batch(paths, force=args.force, glossary=glossary,
                                         api_base=args.api_base, model=args.model,
                                         ignore_matcher=matcher, repair=args.repair,
