@@ -5,6 +5,12 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] - 2026-12-24
+
+### 新增
+
+- CLI 补齐 unix-cli 规范项:`-V` 短选项(等价 `--version`);`--help` 末尾增加「报告问题」入口(GitHub Issues 链接);`--version` 输出补版权与许可证行(GNU 格式,首行「程序名 版本」不变,自动解析兼容)。303/303 测试通过(新增 3 项)。
+
 ## [0.7.8] - 2026-12-24
 
 ### 变更
@@ -221,6 +227,7 @@
 - README 补充代码仓库链接、git clone 安装路径与许可证章节
 - CLAUDE.md 更新远程仓库与文件跟踪状态说明
 
+[0.8.0]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.8.0
 [0.7.8]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.7.8
 [0.7.7]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.7.7
 [0.7.6]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.7.6
