@@ -18,16 +18,17 @@ OLLAMA_MODEL = "index-translate-9b:latest"
 DEFAULT_GLOSSARY = os.path.join(os.path.expanduser("~"), ".config", "md2zh", "glossary.json")
 
 RETRY_TIMES = 2
+# 非 504 故障的重试次数(504 走专属长计划,见 GATEWAY_TIMEOUT_BACKOFFS)。
 # 首次重试前等待秒数,之后按 2 的幂翻倍(1s、2s)。取 1s 的依据:实测瞬时 412 在
 # 用户手动稍后重试(数秒量级)即恢复,故秒级退避足够;再长会显著拖慢批量失败场景
-# (秒级退避下单次请求最坏 3×120s + 3s,退避仅占 0.8%;
-# 504 长退避含 0~50% jitter 上扩,最坏 3×120s + 112.5s)
+# (秒级退避下单次请求最坏 3×120s + 3s,退避仅占 0.8%;504 长计划含 0~50% jitter
+# 上扩,单请求最坏 5×120s + (25+50+300+600)×1.5 ≈ 34 分钟)
 RETRY_BACKOFF = 1.0
 # 504 网关超时:网关已放弃等待后端,说明后端仍在忙/过载,按瞬时 412 标定的
-# 秒级退避不足以让故障窗口消退,504 专用较长退避(25s、50s)。
-# shortcut: 25.0(5s/10s 的 5 倍,用户实测 5s/10s 仍不足)未按 504 恢复窗口精确标定;
-# 用户报 504 重试仍全败时上调
-GATEWAY_TIMEOUT_BACKOFF = 25.0
+# 秒级退避不足以让故障窗口消退。25s/50s 两轮快速试探后追加 5m/10m 长退避
+# (用户实测 25s/50s 仍不足),共 4 次重试、5 次尝试。
+# shortcut: 5m/10m 未按 504 恢复窗口精确标定;用户报 5m/10m 重试仍全败时再加长
+GATEWAY_TIMEOUT_BACKOFFS = (25.0, 50.0, 300.0, 600.0)
 REQUEST_TIMEOUT = 120
 # 流式响应总时长上限:timeout 只约束单次 socket 读,网关心跳字节按时到达时
 # iter_lines 可无限循环(2026-12-14 py-spy 现场实证)。健康 chunk 实测 30~90s;
@@ -123,12 +124,12 @@ def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = ""
                           constraints)
 
 
-def _backoff_for(err: Exception | None) -> float:
-    """按最近一次错误选退避基数:504 网关超时用长退避,其余故障保持秒级。"""
+def _retry_plan(err: Exception | None) -> list[float]:
+    """按最近一次错误选重试计划:504 用「快速两轮 + 5m/10m 长退避」,其余故障保持秒级。"""
     if isinstance(err, requests.HTTPError) and err.response is not None \
             and err.response.status_code == 504:
-        return GATEWAY_TIMEOUT_BACKOFF
-    return RETRY_BACKOFF
+        return list(GATEWAY_TIMEOUT_BACKOFFS)
+    return [RETRY_BACKOFF, RETRY_BACKOFF * 2]
 
 
 def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
@@ -137,6 +138,7 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
     """流式调用 chat/completions,失败自动重试,重试耗尽抛 TranslateError。
 
     采用流式请求规避非流式长文本的网关 504 超时(见 references/call_api.py)。
+    504 网关超时走专属重试计划:25s/50s 快速两轮 + 5m/10m 长退避,共 4 次重试。
     ollama=True 走本地 OpenAI 兼容端点:省略 B 站特有的 chat_template_kwargs,
     网关 412 的 User-Agent 要求不适用。
     cancel 置位时协作取消:立即抛 TranslateError("已取消"),不重试、不退避。
@@ -155,7 +157,8 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
     # 本地 ollama 无此要求,空 dict 让 requests 使用默认 UA
     headers = {"User-Agent": "Index-Translate-Client/1.0"} if not ollama else {}
     last_error: Exception | None = None
-    for attempt in range(RETRY_TIMES + 1):
+    attempt = 0
+    while True:
         if cancel is not None and cancel.is_set():
             raise TranslateError("已取消")
         start = monotonic()
@@ -219,20 +222,25 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
             if cancel is not None and cancel.is_set():
                 raise TranslateError("已取消") from e
             last_error = e
-        if attempt < RETRY_TIMES:
-            # 指数退避:瞬时故障(网关抖动/限流/间歇 412)需要时间消退,
-            # 无间隔连发会在同一故障窗口内打光全部重试次数
-            delay = _backoff_for(last_error) * 2 ** attempt
-            # 退避上扩 0~50% 随机量:批量多线程齐步退避会在恢复瞬间齐步重试、
-            # 集中冲击刚恢复的网关(-c 500 撞 504 时尤甚);下限保持标定基数不被稀释。
-            # shortcut: 上扩范围 0~50% 为经验值,未按网关行为标定;仍见齐步重试冲击时调大上界
-            delay *= uniform(1.0, 1.5)
-            if cancel is not None:
-                # 退避经 cancel.wait 可被取消唤醒:504 长退避(25s)下不可打断的
-                # sleep 会让 Ctrl+C 残留可达 50s,与「秒级收尾」口径相悖
-                if cancel.wait(delay):
-                    raise TranslateError("已取消")
-            else:
-                sleep(delay)
+        # 重试计划按最近一次错误逐次评估(504→长计划含 5m/10m,其余→秒级),
+        # 计划长度即该错误类型的重试次数上限
+        plan = _retry_plan(last_error)
+        if attempt >= len(plan):
+            break
+        # 指数退避:瞬时故障(网关抖动/限流/间歇 412)需要时间消退,
+        # 无间隔连发会在同一故障窗口内打光全部重试次数
+        delay = plan[attempt]
+        # 退避上扩 0~50% 随机量:批量多线程齐步退避会在恢复瞬间齐步重试、
+        # 集中冲击刚恢复的网关(-c 500 撞 504 时尤甚);下限保持标定基数不被稀释。
+        # shortcut: 上扩范围 0~50% 为经验值,未按网关行为标定;仍见齐步重试冲击时调大上界
+        delay *= uniform(1.0, 1.5)
+        if cancel is not None:
+            # 退避经 cancel.wait 可被取消唤醒:504 长退避(5m/10m)下不可打断的
+            # sleep 会让 Ctrl+C 残留可达 10 分钟,与「秒级收尾」口径相悖
+            if cancel.wait(delay):
+                raise TranslateError("已取消")
+        else:
+            sleep(delay)
+        attempt += 1
     # from 保留原始异常链,便于排查根因
     raise TranslateError(str(last_error)) from last_error

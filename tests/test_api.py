@@ -283,14 +283,15 @@ def test_translate_text_cancel_during_backoff_wakes_immediately(
         api.translate_text("http://x/v1", "m", "p", 1024, cancel=cancel)
     assert "已取消" in str(e.value)
     assert count["n"] == 1
-    assert cancel.wait_calls == [api.GATEWAY_TIMEOUT_BACKOFF]
+    assert cancel.wait_calls == [api.GATEWAY_TIMEOUT_BACKOFFS[0]]
     assert sleep_calls == []
 
 
 def test_backoff_with_unset_cancel_waits_full_delay(monkeypatch, sleep_calls):
     # 批量生产路径:cancel 非 None 且未置位时,退避经 cancel.wait 等满时返回 False
     # (记录调用而不真等),不落到 sleep 分支——这是批量 504 长退避的主路径。
-    # 用假 Event 的 wait 恒 True 只能钉住唤醒,钉不住这条路径
+    # 用假 Event 的 wait 恒 True 只能钉住唤醒,钉不住这条路径;
+    # 504 四轮失败后成功,覆盖含 5m/10m 在内的完整计划
     class _SpyEvent(threading.Event):
         def __init__(self):
             super().__init__()
@@ -305,16 +306,15 @@ def test_backoff_with_unset_cancel_waits_full_delay(monkeypatch, sleep_calls):
 
     def fake_post(url, json, timeout, stream, headers=None):
         count["n"] += 1
-        if count["n"] < 3:
+        if count["n"] < 5:
             return _FakeStatusResponse(504)
         return _FakeResponse([_sse("译文"), "data: [DONE]"])
 
     monkeypatch.setattr(api, "uniform", lambda lo, hi: 1.0)
     monkeypatch.setattr(api.requests, "post", fake_post)
     assert api.translate_text("http://x/v1", "m", "p", 1024, cancel=cancel) == "译文"
-    assert count["n"] == 3
-    assert cancel.wait_calls == [api.GATEWAY_TIMEOUT_BACKOFF,
-                                 api.GATEWAY_TIMEOUT_BACKOFF * 2]
+    assert count["n"] == 5
+    assert cancel.wait_calls == list(api.GATEWAY_TIMEOUT_BACKOFFS)
     assert sleep_calls == []  # cancel 路径不走 sleep
 
 
@@ -393,7 +393,7 @@ def test_gateway_timeout_504_backs_off_longer(monkeypatch, sleep_calls):
     monkeypatch.setattr(api.requests, "post", fake_post)
     assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
     assert count["n"] == 3
-    assert sleep_calls == [api.GATEWAY_TIMEOUT_BACKOFF, api.GATEWAY_TIMEOUT_BACKOFF * 2]
+    assert sleep_calls == [api.GATEWAY_TIMEOUT_BACKOFFS[0], api.GATEWAY_TIMEOUT_BACKOFFS[1]]
 
 
 def test_other_5xx_keeps_short_backoff(monkeypatch, sleep_calls):
@@ -430,7 +430,7 @@ def test_backoff_follows_last_error_504_then_502(monkeypatch, sleep_calls):
     monkeypatch.setattr(api.requests, "post", fake_post)
     assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
     assert count["n"] == 3
-    assert sleep_calls == [api.GATEWAY_TIMEOUT_BACKOFF, api.RETRY_BACKOFF * 2]
+    assert sleep_calls == [api.GATEWAY_TIMEOUT_BACKOFFS[0], api.RETRY_BACKOFF * 2]
 
 
 def test_backoff_jitter_spreads_retry_waves(monkeypatch, sleep_calls):
@@ -455,12 +455,13 @@ def test_backoff_jitter_spreads_retry_waves(monkeypatch, sleep_calls):
 
 def test_gateway_timeout_backoff_is_literal_value():
     # 值钉死为字面量(不从实现派生):改常量必须同时改这里,这正是想要的摩擦
-    assert api.GATEWAY_TIMEOUT_BACKOFF == 25
+    assert api.GATEWAY_TIMEOUT_BACKOFFS == (25.0, 50.0, 300.0, 600.0)
 
 
-@pytest.mark.parametrize("status", [408, 412, 429, 500, 502, 503, 504])
+@pytest.mark.parametrize("status", [408, 412, 429, 500, 502, 503])
 def test_retryable_status_exhausts_retries(monkeypatch, sleep_calls, status):
-    # 可重试状态码:退避重试至上限后才抛错。
+    # 可重试状态码(504 除外,其走「快速两轮 + 5m/10m 长退避」专属计划,
+    # 见 test_gateway_timeout_504_exhausts_after_long_backoffs):退避重试至上限后才抛错。
     # 状态码列表刻意写成字面量、不从 api.RETRYABLE_STATUS 派生——若从常量派生,
     # 常量被改坏时参数列表会跟着缩小,测试永远发现不了(实测:删掉 429 后本用例
     # 从 5 个降到 4 个、全绿)。改常量必须同时改这里,这正是想要的摩擦。
@@ -475,6 +476,23 @@ def test_retryable_status_exhausts_retries(monkeypatch, sleep_calls, status):
         api.translate_text("http://x/v1", "m", "p", 1024)
     assert count["n"] == api.RETRY_TIMES + 1
     assert len(sleep_calls) == api.RETRY_TIMES  # 最后一次失败后不再等待
+
+
+def test_gateway_timeout_504_exhausts_after_long_backoffs(monkeypatch, sleep_calls):
+    # 504 专属计划:25s/50s 快速两轮 + 5m/10m 长退避,4 次重试(5 次尝试)后才耗尽。
+    # 序列写成字面量钉死,防 25/50/300/600 顺序被改乱
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        return _FakeStatusResponse(504)
+
+    monkeypatch.setattr(api, "uniform", lambda lo, hi: 1.0)
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    with pytest.raises(api.TranslateError):
+        api.translate_text("http://x/v1", "m", "p", 1024)
+    assert count["n"] == 5
+    assert sleep_calls == [25.0, 50.0, 300.0, 600.0]
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
