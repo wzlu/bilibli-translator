@@ -24,9 +24,10 @@ RETRY_TIMES = 2
 # (秒级退避下单次请求最坏 3×120s + 3s,退避仅占 0.8%;504 长计划含 0~50% jitter
 # 上扩,单请求最坏 5×120s + (25+50+300+600)×1.5 ≈ 34 分钟)
 RETRY_BACKOFF = 1.0
-# 504 网关超时:网关已放弃等待后端,说明后端仍在忙/过载,按瞬时 412 标定的
-# 秒级退避不足以让故障窗口消退。25s/50s 两轮快速试探后追加 5m/10m 长退避
-# (用户实测 25s/50s 仍不足),共 4 次重试、5 次尝试。
+# 504 网关超时与 412 前置拒绝:网关已放弃等待/拒绝请求,说明后端仍在忙/过载,
+# 按瞬时故障标定的秒级退避不足以让故障窗口消退。25s/50s 两轮快速试探后追加
+# 5m/10m 长退避(504 经用户实测逐级加长;412 按用户裁决与 504 共用同一计划),
+# 共 4 次重试、5 次尝试。
 # shortcut: 5m/10m 未按 504 恢复窗口精确标定;用户报 5m/10m 重试仍全败时再加长
 GATEWAY_TIMEOUT_BACKOFFS = (25.0, 50.0, 300.0, 600.0)
 REQUEST_TIMEOUT = 120
@@ -125,9 +126,9 @@ def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = ""
 
 
 def _retry_plan(err: Exception | None) -> list[float]:
-    """按最近一次错误选重试计划:504 用「快速两轮 + 5m/10m 长退避」,其余故障保持秒级。"""
+    """按最近一次错误选重试计划:504 网关超时与 412 前置拒绝共用「快速两轮 + 5m/10m 长退避」,其余故障保持秒级。"""
     if isinstance(err, requests.HTTPError) and err.response is not None \
-            and err.response.status_code == 504:
+            and err.response.status_code in (412, 504):
         return list(GATEWAY_TIMEOUT_BACKOFFS)
     return [RETRY_BACKOFF, RETRY_BACKOFF * 2]
 
@@ -138,7 +139,7 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
     """流式调用 chat/completions,失败自动重试,重试耗尽抛 TranslateError。
 
     采用流式请求规避非流式长文本的网关 504 超时(见 references/call_api.py)。
-    504 网关超时走专属重试计划:25s/50s 快速两轮 + 5m/10m 长退避,共 4 次重试。
+    504 网关超时与 412 前置拒绝共用专属重试计划:25s/50s 快速两轮 + 5m/10m 长退避,共 4 次重试。
     ollama=True 走本地 OpenAI 兼容端点:省略 B 站特有的 chat_template_kwargs,
     网关 412 的 User-Agent 要求不适用。
     cancel 置位时协作取消:立即抛 TranslateError("已取消"),不重试、不退避。
