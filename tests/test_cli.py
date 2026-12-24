@@ -17,6 +17,34 @@ def test_version_exits_zero(capsys):
     assert "md2zh" in capsys.readouterr().out
 
 
+def test_version_short_flag_V(capsys):
+    # -V 与 --version 等价(命令行工具通行的短形式)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["-V"])
+    assert e.value.code == 0
+    assert "md2zh" in capsys.readouterr().out
+
+
+def test_version_mentions_license(capsys):
+    # GNU 格式:版本输出含版权与许可证行,首行仍为「程序名 版本」(自动解析兼容)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--version"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "Copyright (C) 2026 Wenzel" in out
+    assert "License MIT" in out
+
+
+def test_help_mentions_issue_tracker(capsys):
+    # --help 末尾给出 bug 报告入口(unix-cli help-structure 规则)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "报告问题" in out
+    assert "github.com/wzlu/bilibli-translator/issues" in out
+
+
 def test_missing_args_exit_usage(capsys):
     with pytest.raises(SystemExit) as e:
         cli.main([])

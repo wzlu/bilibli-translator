@@ -84,7 +84,7 @@ md2zh FILE | md2zh - | md2zh --filelist LIST [选项]   # txt2zh 为同一入口
   --api-base URL    默认 https://index-translate.bilibili.com/v1
   --model M         默认 Index-Translate-35B-A3B
   --ollama          使用本地 ollama 翻译(端点 http://localhost:11434/v1,模型 index-translate-9b:latest,强制单线程;与显式 --api-base/--model/-c N≠1 冲突报错退出 64)
-  -h/--help/--version
+  -h/--help/-V/--version
 ```
 
 批量模式自动读取当前目录 `.translateignore`(命中文件略过,计入「忽略」统计)。

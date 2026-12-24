@@ -58,7 +58,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="校验失败后的重译次数 0-2(默认 0;失败一律采用译文,不回退原文)")
     parser.add_argument("-c", "--max-threads", type=int, default=None, metavar="N",
                         help="--filelist 模式最大并发线程数(默认 10;仅批量模式生效)")
-    parser.add_argument("--version", action="version", version=f"{_prog()} {__version__}")
+    parser.add_argument("-V", "--version", action="version",
+                        version=(f"{_prog()} {__version__}\n"
+                                 "Copyright (C) 2026 Wenzel\n"
+                                 "License MIT: <https://opensource.org/licenses/MIT>"))
     parser.epilog = (
         "示例:\n"
         "  {prog} ABC.md                      翻译单个 Markdown 文件,生成 ABC_zh.md\n"
@@ -72,7 +75,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "  {prog} ABC.md --ollama             使用本地 ollama 离线翻译(强制单线程)\n"
         "  cat ABC.md | {prog} -              管道过滤器(stdin → stdout)\n"
         "  cat page.html | {prog} - --format html  管道过滤器(HTML,stdin 无扩展名需显式 --format)\n"
-        "  {prog} ABC.md --repair 2            校验失败后重译至多 2 次(默认不重译)"
+        "  {prog} ABC.md --repair 2            校验失败后重译至多 2 次(默认不重译)\n"
+        "\n"
+        "报告问题: https://github.com/wzlu/bilibli-translator/issues"
     ).format(prog=_prog())
     args = parser.parse_args(argv)
     if args.file and args.filelist:
