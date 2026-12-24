@@ -314,7 +314,45 @@ def test_retry_backs_off_between_attempts(monkeypatch, sleep_calls):
     assert sleep_calls == [api.RETRY_BACKOFF, api.RETRY_BACKOFF * 2]  # 指数退避
 
 
-@pytest.mark.parametrize("status", [408, 412, 429, 500, 502, 503])
+def test_gateway_timeout_504_backs_off_longer(monkeypatch, sleep_calls):
+    # 504 网关超时:网关已放弃等待后端,秒级退避(按瞬时 412 标定)不足以让
+    # 故障窗口消退,需较长退避再试
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        if count["n"] < 3:
+            return _FakeStatusResponse(504)
+        return _FakeResponse([_sse("译文"), "data: [DONE]"])
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
+    assert count["n"] == 3
+    assert sleep_calls == [api.GATEWAY_TIMEOUT_BACKOFF, api.GATEWAY_TIMEOUT_BACKOFF * 2]
+
+
+def test_other_5xx_keeps_short_backoff(monkeypatch, sleep_calls):
+    # 长退避仅限 504:其余 5xx 与瞬时 4xx 共用秒级退避(钉住比较符是 == 504 而非 >= 500)
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        if count["n"] < 3:
+            return _FakeStatusResponse(502)
+        return _FakeResponse([_sse("译文"), "data: [DONE]"])
+
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
+    assert count["n"] == 3
+    assert sleep_calls == [api.RETRY_BACKOFF, api.RETRY_BACKOFF * 2]
+
+
+def test_gateway_timeout_backoff_is_literal_value():
+    # 值钉死为字面量(不从实现派生):改常量必须同时改这里,这正是想要的摩擦
+    assert api.GATEWAY_TIMEOUT_BACKOFF == 5
+
+
+@pytest.mark.parametrize("status", [408, 412, 429, 500, 502, 503, 504])
 def test_retryable_status_exhausts_retries(monkeypatch, sleep_calls, status):
     # 可重试状态码:退避重试至上限后才抛错。
     # 状态码列表刻意写成字面量、不从 api.RETRYABLE_STATUS 派生——若从常量派生,

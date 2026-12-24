@@ -23,6 +23,10 @@ RETRY_TIMES = 2
 RETRY_BACKOFF = 1.0
 # shortcut: 退避无 jitter,--filelist 多线程下若多个线程同时撞 412 会齐步退避、
 # 齐步重试(理论上可能延长限流窗口);观测到批量模式 412 成片出现时再加随机抖动
+# 504 网关超时:网关已放弃等待后端,说明后端仍在忙/过载,按瞬时 412 标定的
+# 秒级退避不足以让故障窗口消退,504 专用较长退避(5s、10s)。
+# shortcut: 5.0 为经验起点,未按 504 恢复窗口实测标定;用户报 504 重试仍全败时上调
+GATEWAY_TIMEOUT_BACKOFF = 5.0
 REQUEST_TIMEOUT = 120
 # 流式响应总时长上限:timeout 只约束单次 socket 读,网关心跳字节按时到达时
 # iter_lines 可无限循环(2026-12-14 py-spy 现场实证)。健康 chunk 实测 30~90s;
@@ -118,6 +122,14 @@ def build_frontmatter_prompt(text: str, glossary: list[str], fix_notes: str = ""
                           constraints)
 
 
+def _backoff_for(err: Exception | None) -> float:
+    """按最近一次错误选退避基数:504 网关超时用长退避,其余故障保持秒级。"""
+    if isinstance(err, requests.HTTPError) and err.response is not None \
+            and err.response.status_code == 504:
+        return GATEWAY_TIMEOUT_BACKOFF
+    return RETRY_BACKOFF
+
+
 def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
                    ollama: bool = False,
                    cancel: threading.Event | None = None) -> str:
@@ -209,6 +221,6 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
         if attempt < RETRY_TIMES:
             # 指数退避:瞬时故障(网关抖动/限流/间歇 412)需要时间消退,
             # 无间隔连发会在同一故障窗口内打光全部重试次数
-            sleep(RETRY_BACKOFF * 2 ** attempt)
+            sleep(_backoff_for(last_error) * 2 ** attempt)
     # from 保留原始异常链,便于排查根因
     raise TranslateError(str(last_error)) from last_error
