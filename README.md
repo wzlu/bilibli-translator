@@ -156,7 +156,7 @@ POST https://index-translate.bilibili.com/v1/chat/completions
 
 - 默认模型 `Index-Translate-35B-A3B`(可用 `--model`/`--api-base` 覆盖);
 - 流式请求(规避非流式长文本 504)、`temperature=0.0`、关闭思维链输出;
-- 自动重试 2 次、**指数退避**(1s、2s):网络错误、5xx 与 408/412/429 属可重试,其余 4xx 源于请求本身故立即失败;重试耗尽报退出码 75;
+- 自动重试 2 次、**指数退避**(1s、2s;**HTTP 504 网关超时用长退避 25s、50s,各带 0~50% 随机上扩**):网络错误、5xx 与 408/412/429 属可重试,其余 4xx 源于请求本身故立即失败;重试耗尽报退出码 75;
 - 完整协议参考 `references/call_api.py`(支持图片翻译、本地代理等更多能力,本工具未复制)。
 
 `--ollama` 模式下改用本地 ollama 的 OpenAI 兼容端点(需本机已运行 ollama 且已拉取 `index-translate-9b:latest`):
@@ -208,7 +208,7 @@ python -m pytest -v --junitxml=reports/junit.xml   # 生成测试报告
 - 校验失败采用译文意味着极端情况下个别损坏块以译文写出,stderr 会给出明确警告;
 - stdin 模式:`--force` 为 no-op;纯空白输入静默退出(退出 0、无输出);输出统一 LF(与文件模式行尾保真不同);
 - 忽略列表通配匹配:`**` 与段内 `*` 语义同 gitignore 子集;无 `**` 的相对模式可能轻微过匹配段边界(如 `docs/a*.md` 会命中 `xdocs/a.md`),损害有界(多跳过可在 stderr 审计)。
-- 批量模式 Ctrl-C/下游管道关闭后,运行中的请求至多延续「重试×超时」(最坏约 6 分钟)进程才退出;未启动任务会被取消。
+- 批量模式 Ctrl-C/下游管道关闭后,未启动任务会被取消,在飞 worker 秒级收尾(退避等待可被取消唤醒);流静默期(无数据到达)最坏等 120s 读超时才退出。
 - 批量列表去重按路径字符串精确匹配,同一文件的不同写法(如 `a.md` 与 `./a.md`)不去重;两个进程并发跑重叠列表的竞态未根治(无锁文件)——损害有界(至多多一次 API 调用,原子写保证结果正确)。
 - `--ollama` 本地后端:模型 thinking 输出计入输出预算(max_tokens),超长输出可能被静默截断;120s 超时对本地慢速推理余量有限;代理环境下 localhost 请求未豁免 HTTP_PROXY(需直连时自行设置 no_proxy)。
 - 多格式(HTML):HTML 属性(alt/title/placeholder)不译,`lang`/`meta` 不改写;HTML5 双重转义态(如 script 内 `<!--<script>`)与 textarea/title 的 RCDATA 语义不特判,CDATA 内含 `>` 在首个 `>` 处截断;正文以 `<`+字母 开头(如 `<apple`)会被当作标签误保护、该段不翻译;畸形 HTML(未闭合标签/引号)余文不保护地进入送译文本(protect→restore 往返恒等;译文若改写余文将触发裸字符校验警告)。

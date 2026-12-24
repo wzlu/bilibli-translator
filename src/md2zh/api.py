@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import threading
+from random import uniform
 from time import monotonic, sleep
 
 import requests
@@ -19,14 +20,14 @@ DEFAULT_GLOSSARY = os.path.join(os.path.expanduser("~"), ".config", "md2zh", "gl
 RETRY_TIMES = 2
 # 首次重试前等待秒数,之后按 2 的幂翻倍(1s、2s)。取 1s 的依据:实测瞬时 412 在
 # 用户手动稍后重试(数秒量级)即恢复,故秒级退避足够;再长会显著拖慢批量失败场景
-# (单次请求最坏 3×120s + 3s,退避仅占 0.8%,不改变既有「约 6 分钟」口径)
+# (秒级退避下单次请求最坏 3×120s + 3s,退避仅占 0.8%;
+# 504 长退避含 0~50% jitter 上扩,最坏 3×120s + 112.5s)
 RETRY_BACKOFF = 1.0
-# shortcut: 退避无 jitter,--filelist 多线程下若多个线程同时撞 412 会齐步退避、
-# 齐步重试(理论上可能延长限流窗口);观测到批量模式 412 成片出现时再加随机抖动
 # 504 网关超时:网关已放弃等待后端,说明后端仍在忙/过载,按瞬时 412 标定的
-# 秒级退避不足以让故障窗口消退,504 专用较长退避(5s、10s)。
-# shortcut: 5.0 为经验起点,未按 504 恢复窗口实测标定;用户报 504 重试仍全败时上调
-GATEWAY_TIMEOUT_BACKOFF = 5.0
+# 秒级退避不足以让故障窗口消退,504 专用较长退避(25s、50s)。
+# shortcut: 25.0(5s/10s 的 5 倍,用户实测 5s/10s 仍不足)未按 504 恢复窗口精确标定;
+# 用户报 504 重试仍全败时上调
+GATEWAY_TIMEOUT_BACKOFF = 25.0
 REQUEST_TIMEOUT = 120
 # 流式响应总时长上限:timeout 只约束单次 socket 读,网关心跳字节按时到达时
 # iter_lines 可无限循环(2026-12-14 py-spy 现场实证)。健康 chunk 实测 30~90s;
@@ -221,6 +222,17 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
         if attempt < RETRY_TIMES:
             # 指数退避:瞬时故障(网关抖动/限流/间歇 412)需要时间消退,
             # 无间隔连发会在同一故障窗口内打光全部重试次数
-            sleep(_backoff_for(last_error) * 2 ** attempt)
+            delay = _backoff_for(last_error) * 2 ** attempt
+            # 退避上扩 0~50% 随机量:批量多线程齐步退避会在恢复瞬间齐步重试、
+            # 集中冲击刚恢复的网关(-c 500 撞 504 时尤甚);下限保持标定基数不被稀释。
+            # shortcut: 上扩范围 0~50% 为经验值,未按网关行为标定;仍见齐步重试冲击时调大上界
+            delay *= uniform(1.0, 1.5)
+            if cancel is not None:
+                # 退避经 cancel.wait 可被取消唤醒:504 长退避(25s)下不可打断的
+                # sleep 会让 Ctrl+C 残留可达 50s,与「秒级收尾」口径相悖
+                if cancel.wait(delay):
+                    raise TranslateError("已取消")
+            else:
+                sleep(delay)
     # from 保留原始异常链,便于排查根因
     raise TranslateError(str(last_error)) from last_error
