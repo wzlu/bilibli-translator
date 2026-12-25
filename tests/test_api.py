@@ -1,4 +1,6 @@
+import sys
 import threading
+import time
 
 import pytest
 
@@ -630,3 +632,81 @@ def test_build_prompt_default_is_md_constraints():
     assert "只输出纯文本译文" not in prompt  # html/txt 约束不得混入默认路径
     assert "严格保留 markdown 语法结构,全部格式标记与链接结构原样保留,仅翻译文字内容。" in prompt
     assert "表格保持行数与列数,分隔行保持。" in prompt
+
+
+def test_verbose_retry_prints_diagnostics(monkeypatch, sleep_calls, capsys):
+    # verbose 打开时每次重试前打印:尝试序数/总数、失败原因、实际等待秒数(jitter 后)
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        if count["n"] < 3:
+            return _FakeStatusResponse(504)
+        return _FakeResponse([_sse("译文"), "data: [DONE]"])
+
+    monkeypatch.setattr(api, "VERBOSE", True)
+    monkeypatch.setattr(api, "uniform", lambda lo, hi: 1.0)
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
+    err = capsys.readouterr().err
+    assert "md2zh: 第 1/5 次尝试失败" in err
+    assert "25.0s 后重试" in err
+    assert "md2zh: 第 2/5 次尝试失败" in err
+    assert "50.0s 后重试" in err
+    assert "504" in err
+
+
+def test_verbose_off_prints_no_retry_diagnostics(monkeypatch, sleep_calls, capsys):
+    # 默认关闭:重试期间 stderr 静默(既有行为不回归)
+    count = {"n": 0}
+
+    def fake_post(url, json, timeout, stream, headers=None):
+        count["n"] += 1
+        if count["n"] < 3:
+            return _FakeStatusResponse(504)
+        return _FakeResponse([_sse("译文"), "data: [DONE]"])
+
+    monkeypatch.setattr(api, "uniform", lambda lo, hi: 1.0)
+    monkeypatch.setattr(api.requests, "post", fake_post)
+    assert api.translate_text("http://x/v1", "m", "p", 1024) == "译文"
+    assert "次尝试失败" not in capsys.readouterr().err
+
+
+class _SplitWriter:
+    """把每次 write 拆两半并让出 GIL:无锁并发下必然交错,有锁则行完整。"""
+
+    def __init__(self):
+        self.buf = ""
+
+    def write(self, s):
+        half = len(s) // 2
+        self.buf += s[:half]
+        time.sleep(0.001)  # 让出 GIL,给另一线程交错窗口
+        self.buf += s[half:]
+        return len(s)
+
+    def flush(self):
+        pass
+
+
+def test_vprint_serializes_concurrent_lines(monkeypatch):
+    # api 层诊断行单行不交错:与 translator._warn 同构的模块级锁(_SplitWriter 模式)
+    writer = _SplitWriter()
+    monkeypatch.setattr(sys, "stderr", writer)
+    monkeypatch.setattr(api, "VERBOSE", True)
+    msg_a = "md2zh: " + "A" * 200
+    msg_b = "md2zh: " + "B" * 200
+
+    def spam(msg):
+        for _ in range(100):
+            api._vprint(msg)
+
+    threads = [threading.Thread(target=spam, args=(m,)) for m in (msg_a, msg_b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert writer.buf, "并发 _vprint 无输出,断言失效"
+    for line in writer.buf.split("\n"):
+        if line:
+            assert line in (msg_a, msg_b), "并发 _vprint 行间交错"

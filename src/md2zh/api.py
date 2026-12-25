@@ -19,6 +19,16 @@ DEFAULT_GLOSSARY = os.path.join(os.path.expanduser("~"), ".config", "md2zh", "gl
 
 VERBOSE = False  # 详细诊断开关:cli 在 main() 解析后设置,线程池启动前只读
 
+_stderr_lock = threading.Lock()
+
+
+def _vprint(message: str) -> None:
+    """verbose 诊断输出:批量多线程下与 translator._warn 同构的锁,单行不交错。"""
+    if VERBOSE:
+        with _stderr_lock:
+            print(message, file=sys.stderr)
+
+
 RETRY_TIMES = 2
 # 非 504 故障的重试次数(504 走专属长计划,见 GATEWAY_TIMEOUT_BACKOFFS)。
 # 首次重试前等待秒数,之后按 2 的幂翻倍(1s、2s)。取 1s 的依据:实测瞬时 412 在
@@ -237,6 +247,8 @@ def translate_text(api_base: str, model: str, prompt: str, max_tokens: int,
         # 集中冲击刚恢复的网关(-c 500 撞 504 时尤甚);下限保持标定基数不被稀释。
         # shortcut: 上扩范围 0~50% 为经验值,未按网关行为标定;仍见齐步重试冲击时调大上界
         delay *= uniform(1.0, 1.5)
+        # 诊断打印放在等待之前:长退避(5m/10m)期间用户能看到「程序在等什么」
+        _vprint(f"md2zh: 第 {attempt + 1}/{len(plan) + 1} 次尝试失败: {last_error}; {delay:.1f}s 后重试")
         if cancel is not None:
             # 退避经 cancel.wait 可被取消唤醒:504 长退避(5m/10m)下不可打断的
             # sleep 会让 Ctrl+C 残留可达 10 分钟,与「秒级收尾」口径相悖
