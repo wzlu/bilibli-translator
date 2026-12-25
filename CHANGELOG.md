@@ -5,6 +5,12 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0] - 2026-12-25
+
+### 新增
+
+- `-v/--verbose` 诊断开关(用户需求):模块级标志 `api.VERBOSE`(默认关闭,main() 派发前设置一次),打开后在 stderr 追加两类诊断——API 重试/退避细节(每次重试前打印「第 N/M 次尝试失败: <原因>; X.Xs 后重试」,X 为 jitter 后实际值,长退避 5m/10m 期间可见)与块级翻译进度(frontmatter/单次/分段各一行:字符数、输出预算、`{source}: ` 来源前缀,stdin 为 `<stdin>`)。stdout 数据契约不变,默认输出逐字节不变。跨层 stderr 串行化:translator._warn 与 api._vprint 共享 `api._stderr_lock`(opuse 终审实证:两层独立锁时跨层并发可交错 328/400 行)。316/316 测试通过(新增 12 项,含跨层交错 RED→GREEN 守卫)。
+
 ## [0.8.0] - 2026-12-24
 
 ### 新增
@@ -227,6 +233,7 @@
 - README 补充代码仓库链接、git clone 安装路径与许可证章节
 - CLAUDE.md 更新远程仓库与文件跟踪状态说明
 
+[0.9.0]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.9.0
 [0.8.0]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.8.0
 [0.7.8]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.7.8
 [0.7.7]: https://github.com/wzlu/bilibli-translator/releases/tag/v0.7.7
