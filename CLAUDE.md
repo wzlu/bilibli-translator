@@ -2,15 +2,15 @@
 
 ## Overview
 
-将英文 Markdown / HTML / TXT 文件翻译为中文的 Python 命令行工具(≥3.10),基于 Bilibili Index-Translate 免费翻译 API。亦支持本地 ollama 离线翻译(`--ollama`)。格式按扩展名自动推断(`.md/.markdown→md`、`.html/.htm→html`、`.txt→txt`,未知扩展名回落 md),可用 `--format` 显式覆盖;文件模式译文保存于原文件同目录,命名为 `*_zh.<原扩展名>`(如 `ABC.md → ABC_zh.md`);`md2zh -` 支持 stdin 读入、译文写 stdout(管道过滤器);`txt2zh` 为同一入口的命令别名。符合 unix-cli 规范,全流程自动化、无人值守。版本号见 `md2zh --version`(单一来源 `src/md2zh/__init__.py`,不在文档里复写)。
+将英文 Markdown / HTML / TXT 文件翻译为中文的 Python 命令行工具(≥3.10),基于 Bilibili Index-Translate 免费翻译 API。亦支持本地 ollama 离线翻译(`--ollama`)。格式按扩展名自动推断(`.md/.markdown→md`、`.html/.htm→html`、`.txt→txt`,未知扩展名回落 md),可用 `--format` 显式覆盖;文件模式译文保存于原文件同目录,命名为 `*_zh.<原扩展名>`(如 `ABC.md → ABC_zh.md`);`md2zh -` 支持 stdin 读入、译文写 stdout(管道过滤器);`txt2zh` 为同一入口的命令别名;`-v/--verbose` 输出诊断(API 重试/退避与块级进度)到 stderr。符合 unix-cli 规范,全流程自动化、无人值守。版本号见 `md2zh --version`(单一来源 `src/md2zh/__init__.py`,不在文档里复写)。
 
 ## Architecture
 
 九模块分层(职责边界严格,不跨层):
 
-- `cli.py` — 参数解析(用法错误退出 64)、`-` 路由到 stdin 模式、退出码映射、main 入口(SIGINT/SIGPIPE 捕获);`--format` 选项与 `txt2zh` 别名程序名显示
-- `translator.py` — 编排层:单文件全流程、修复循环、批量处理、stdin 模式(run_stdin)、原子写;退出码常量全 CLI 唯一出处;调用点按格式注册表分派(`fmt=None` 回落 md);批量取消令牌(cancel 由 run_batch 创建/置位,贯穿翻译链路)与 O(1) 完成通知队列(done-callback + Queue 定时取件,WAIT_POLL_INTERVAL,Windows Ctrl+C 可达性)
-- `api.py` — 术语表加载、按格式注入约束的提示词构建、流式翻译请求与带退避的重试(非 504/412 指数退避 1s/2s,504/412 共用专属计划 25s/50s→5m/10m;按状态码区分可重试/立即失败;流总时长上限 STREAM_DEADLINE 与协作取消 cancel;运行期依赖仅 `requests`)
+- `cli.py` — 参数解析(用法错误退出 64)、`-` 路由到 stdin 模式、退出码映射、main 入口(SIGINT/SIGPIPE 捕获);`--format` 选项与 `txt2zh` 别名程序名显示;`-v/--verbose` 解析与 `api.VERBOSE` 全局开关设置(main 派发前)
+- `translator.py` — 编排层:单文件全流程、修复循环、批量处理、stdin 模式(run_stdin)、原子写;退出码常量全 CLI 唯一出处;调用点按格式注册表分派(`fmt=None` 回落 md);批量取消令牌(cancel 由 run_batch 创建/置位,贯穿翻译链路)与 O(1) 完成通知队列(done-callback + Queue 定时取件,WAIT_POLL_INTERVAL,Windows Ctrl+C 可达性);`_vprint` 块级进度诊断(开关在 `api.VERBOSE`)
+- `api.py` — 术语表加载、按格式注入约束的提示词构建、流式翻译请求与带退避的重试(非 504/412 指数退避 1s/2s,504/412 共用专属计划 25s/50s→5m/10m;按状态码区分可重试/立即失败;流总时长上限 STREAM_DEADLINE 与协作取消 cancel;运行期依赖仅 `requests`);`VERBOSE` 诊断开关与 `_vprint`(重试/退避打印,位于退避等待前)
 - `formats.py` — 格式注册表:Format(frozen dataclass:split_frontmatter/protect/restore/chunk_text/validators/constraints)与 md/html/txt 三条目;`infer_format` 按扩展名推断、未知回落 md
 - `html.py` — HTML 适配器:引号感知状态机单遍扫描,标签/属性/注释/doctype/实体/script·style·pre·code 原始块占位保护(令牌 `@@@HTMLBLOCK_n@@@`/`@@@HTMLTAG_n@@@`/`@@@HTMLENT_n@@@`),还原字节级保真
 - `txt.py` — TXT 适配器:零保护直通、空行分段
@@ -30,7 +30,7 @@
 - **frontmatter 独立翻译**:仅译 value,key 与 `---` 标记由提示词约束保持,不校验、不重译、不回退;**超过 `SINGLE_CALL_LIMIT` 的巨型 frontmatter 原样保留不译并警告**——单次调用必被网关拒或静默截断,且该路径无校验网,分段翻译会撕碎 YAML 结构而损坏不可检测
 - **术语表**:`--glossary` 指定 JSON 文件(`{"英文": "中文"}`);缺省自动加载 `~/.config/md2zh/glossary.json`(不存在视为无术语表);以【硬性要求】专名/术语对照附加到每段请求
 - **忽略列表**:`--filelist` 批量模式自动读取当前目录 `.translateignore`(不存在视为无规则);命中文件略过不翻译,计入汇总「忽略」数(交叉情形:非 `--force` 且译文已存在时计「跳过」;忽略优先于扩展名/存在性检查与 `--force` 不变)
-- **批量多线程**:`--filelist` 用 ThreadPoolExecutor(默认 10,可 `-c` 调整)并行翻译,列表重复条目入口保序去重(同一文件单次运行至多一个任务,消除重复行并行双译竞态),译文已存在(非 `--force`)与忽略命中均前置不提交,完成即输出(乱序),计数与汇总在主线程聚合(按文件计一次,不按列表行重复计);未知异常兜底计失败;任意基类异常(中断/下游管道关闭)取消未启动任务后重抛,不等待运行中请求;批量 stderr 串行化:批量模式线程内与主线程的 stderr 打印统一经模块级锁 `_warn` 串行化,消除行间交错;stdout 仅主线程写
+- **批量多线程**:`--filelist` 用 ThreadPoolExecutor(默认 10,可 `-c` 调整)并行翻译,列表重复条目入口保序去重(同一文件单次运行至多一个任务,消除重复行并行双译竞态),译文已存在(非 `--force`)与忽略命中均前置不提交,完成即输出(乱序),计数与汇总在主线程聚合(按文件计一次,不按列表行重复计);未知异常兜底计失败;任意基类异常(中断/下游管道关闭)取消未启动任务后重抛,不等待运行中请求;批量 stderr 串行化:批量模式线程内与主线程的 stderr 打印统一经 `_warn` 串行化(锁为 `api._stderr_lock`,与 api 层共享,跨层单行也不交错);stdout 仅主线程写
 - **本地 ollama 后端**:`--ollama` 经布尔标志贯穿(cli→translator→api),ollama 分支省略 `chat_template_kwargs` 与特殊 UA(仅 B 站网关 412 要求);强制单线程在 CLI 层完成(`max_threads=1`),translator 线程池逻辑不变
 - **换行保真**:文件模式 CRLF 源输出 CRLF,LF 源输出 LF(读取期关闭行尾翻译、检测后管线内部统一 LF、写回源风格);stdin 模式统一 LF 输出(写前折叠混入的 CRLF)
 - **stdin 字节保真**:`md2zh -` 译文经 `sys.stdout.buffer` 字节写出(绕开平台行尾翻译),结尾无换行时补一个 `\n`;空输入直接成功退出不调 API
@@ -92,7 +92,7 @@ md2zh FILE | md2zh - | md2zh --filelist LIST [选项]   # txt2zh 为同一入口
 
 **退出码契约:** 0 成功(含全部跳过/忽略/校验失败采用译文) / 1 批量部分失败 / 64 用法错误 / 65 术语表格式错误或源文件非 UTF-8 / 66 输入不存在 / 74 写失败 / 75 API 临时不可用 / 130 SIGINT / 141 SIGPIPE(下游管道提前关闭)。
 
-**流约定:** stdout 只输出数据(文件/批量模式输出译文路径,每行一个,可管道;stdin 模式输出译文正文);进度、跳过/忽略提示、警告、汇总全部走 stderr;错误消息 GNU 格式 `md2zh: 上下文: 信息`;用户可见错误不打 Python 堆栈。块级修复警告带文件路径前缀(stdin 模式为 `<stdin>`)。
+**流约定:** stdout 只输出数据(文件/批量模式输出译文路径,每行一个,可管道;stdin 模式输出译文正文);进度、跳过/忽略提示、警告、汇总与 `-v/--verbose` 诊断全部走 stderr;错误消息 GNU 格式 `md2zh: 上下文: 信息`;用户可见错误不打 Python 堆栈。块级修复警告带文件路径前缀(stdin 模式为 `<stdin>`)。
 
 ## File Structure
 
@@ -107,7 +107,9 @@ md2zh FILE | md2zh - | md2zh --filelist LIST [选项]   # txt2zh 为同一入口
 └── references/call_api.py   # Bilibili 官方参考实现,保持不动
 ```
 
-## Recent Updates (Updated: 2026-12-24)
+## Recent Updates (Updated: 2026-12-25)
+
+`-v/--verbose` 诊断开关(2026-12-25):用户需求「增加参数 -v/--verbose」。流程:设计(短文档 `docs/superpowers/specs/2026-12-25-md2zh-verbose-design.md`,用户批准)+ 计划(`docs/superpowers/plans/2026-12-25-md2zh-verbose.md`)+ Native 执行,4 实施提交 + 1 终审修复提交,fast-forward 合并回 main(45c673d..78437b7),316/316 通过(新增 12 项)。机制:模块级标志 `api.VERBOSE`(默认 False,cli 在 main() 解析后设置一次、线程池启动前只读——否决沿 `--ollama` 模式显式线程约 15 处签名的方案);api 层 `_vprint` 每次重试前打印「第 N/M 次尝试失败: <原因>; X.Xs 后重试」(X 为 jitter 后实际值,位于退避等待前,长退避 5m/10m 期间可见);translator 层 `_vprint` 打印 frontmatter/单次/分段块级进度(字符数+预算,`{source}: ` 前缀,stdin 为 `<stdin>`);stdout 数据契约不变,默认(无 -v)输出逐字节不变(负向用例 + 全套回归)。opuse 全分支终审:Critical 0、Important 1——**跨层 stderr 行交错**:api 与 translator 各持一把模块级锁互不排斥,`print` 分两次 write、GIL 切换可落其间,终审员用 _SplitWriter 实证 328/400 行损坏;修复为 translator._warn 改用 `api._stderr_lock`(删除自有锁),`test_cross_layer_stderr_lines_do_not_interleave` RED→GREEN(修复前实证交错)。Minor 3 项推迟入账(见 Important Notes)。终审判读要点:两层各自的锁守卫测试只证明单层,规格要求的「单行不交错」是跨层组合命题——每层测试通过 ≠ 组合流满足要求。
 
 412 退避与 504 对齐(2026-12-24):用户裁决「412 的退避策略改为和 504 一致」→ `_retry_plan` 对 HTTP 412/504 共用 `GATEWAY_TIMEOUT_BACKOFFS`(25s/50s→5m/10m,4 次重试、5 次尝试);408/429/其余 5xx/网络错误保持 1s/2s 短计划;`RETRYABLE_STATUS` 不变(仅计划变长,可重试性不变)。300/300 通过(412 从短计划耗尽参数化列表移出、长计划耗尽测试参数化 [412,504];412 退避序列与 jitter 期望同步长计划;字面量元组钉死不变);变异测试:`in (412, 504)` 改回 `== 504` → 412 序列与耗尽两用例报警。
 
@@ -181,6 +183,7 @@ v0.1.0 初版完成:12 个任务全部落地(20 个提交,主分支 main),终审
 - 无空白超大块不译已知限制(0.7.5):阈值 12000 是「网关总量 24576 − 封顶预算 16384 = 8192 prompt tokens,按密集 JSON 保守下界 2.0 字符/token 折算 16384 字符,再留 25% 余量」的推导值,**非网关直接标定**;实测英文 markdown 的 prompt 在 17894/19982 字符 + 16384 预算下均被接受(即真实比率 ≥2.2~2.4),故 12000~约 17000 字符之间存在「网关其实会接受、但被本工具跳过不译」的区间——偏保守是有意的(跳过只损失翻译覆盖率并有警告可审计,送过头则整文件退出 75)。**重开触发**:用户报大量 12000~17000 字符的无空白块被跳过(届时把阈值上调到实证接受的 17000,或引入真实 tokenizer 按 token 数而非字符数判定)
 - 批量 hang 三修复已知限制(2026-12-14):`STREAM_DEADLINE=600s` 对 `--ollama` 慢硬件的合法慢流存在误杀窗口(12200 token 预算在 ~20 token/s 推理即达 600s——16384 预算对应 ~27 token/s;纯 CPU 推理 5~15 token/s 必触发;云端健康 chunk 实测 30~90s、余量 ≥6 倍)——**重开触发**:ollama 实测合法流被「流式响应超时」截断重试(届时随 max_tokens 缩放或加 CLI 开关);取消检查点为「尝试顶部/流式逐行/退避等待(cancel.wait,2026-12-24 起)/chunk 边界」,流静默期不感知取消(静默期无行可查,最坏等 120s 读超时进 except 短路,不修);带超时等待的 ~50ms 信号切片轮询是 CPython Windows 实证行为而非文档承诺(`test_run_batch_ctrl_c_reaches_main_and_cancels_workers` 行为测试钉住);主线程 O(1) 完成通知(done-callback+Queue)**无套件内自动哨兵**——判别性时序测试不可构造(瞬时 fake 被批量收割摊平、慢 fake 被 worker 地板掩盖,实测踩过),机制证据在 `temp/bench_wait_vs_queue.py`(wait() 100 万 futures 单轮 0.61s vs Queue O(1)),**重开触发**:任何人把主线程等待改回 `wait`/`as_completed` 轮询时,必须重新评估百万级 O(pending)/轮成本;百万级 filelist 仍一次性 submit 全部 futures(178 万行实测私有内存 ~1.1GB,有界未动)——**重开触发**:用户反馈超大列表内存不可接受(届时改有界提交/生成器消费)
 - 504/412 长退避已知限制(2026-12-24,同日三次修订):504 网关超时与 412 前置拒绝共用专属计划 `GATEWAY_TIMEOUT_BACKOFFS=(25,50,300,600)`(25s/50s 快速两轮 + 5m/10m 长退避,4 次重试、5 次尝试;0~50% jitter 上扩后单请求总最坏 5×120s+1462.5s≈34 分钟)——仍未按网关恢复窗口精确标定(412 曾有「数秒恢复」实证,长计划是用户裁决对齐 504;504 无精确标定);若源于后端确定性超时/持续拒绝,任何退避/重试都不收敛,5 次尝试后仍整文件退出 75。**重开触发**:用户报 5m/10m 重试仍全败(届时再加长或增加重试次数);或实测 412/504 恢复窗口量级(届时按实证重新标定)
+- verbose 已知限制(2026-12-25,终审 Minor 推迟入账):①重试消息分母按「最近一次错误」的计划长度变化(504→502 时「第 2/5」变「第 2/3」)——真实但略迷惑;②cancel 在重试分支的微秒级竞态窗口内会多打一行「X.Xs 后重试」后立即取消——仅多一行 stderr;③`_SplitWriter` 并发测试助手在 test_api/test_translator 两文件重复(计划明示照抄)。均为诊断输出的外观问题,不影响翻译正确性。**重开触发**:用户反馈分母变化造成困惑(届时把总数钉在首个计划上);或出现第三处需要 `_SplitWriter`(届时抽 conftest 助手)
 - v0.7.1 已知限制(批量去重):去重按路径字符串精确匹配,同一文件的不同写法(`a.md` 与 `./a.md`、Windows 大小写差异)不去重——罕见且损害有界(多一次 API 调用,原子写保证结果正确);跨进程并发竞态需锁文件才能根治,维持 YAGNI 裁决。**重开触发**:两个 md2zh 进程并发跑重叠列表成为真实用法(届时加锁文件);或用户列表混写 `a.md` 与 `./a.md` 导致重复翻译(届时改用 `os.path.normcase`/`normpath` 归一后再去重)
 - **已明确推迟的决策(2026-11-11):永久性 API 错误的退出码语义**。现状:永久错误(参数非法、`--api-base`/`--model` 写错)与瞬时错误同样映射为退出码 75「API 临时不可用」,而 sysexits 的 75 语义是「请稍后重试」,存在偏差。**推迟理由**:①实测该网关的永久错误一律以 **HTTP 200 + SSE `error` 分片**(`invalid_request`)返回,不是 HTTP 4xx——`api.py` 新增的「非可重试 4xx 快速失败」分支针对的是**尚未观测到**的情形,唯一实测到的真实 4xx 是 412 且属瞬时;②要正确分类必须区分「本工具的 bug(如预算公式导致 `invalid_request`)」与「用户配置错误」,**分错会把用户引向排查命令行而不是报 bug**——这个三阶效应比粗粒度但诚实的 75 更糟;③新增退出码需同步 cli 映射 + README 表 + 本文件契约 + 测试,而当前无外部消费者(未发布 PyPI,靠 git clone 安装),收益不成立;④用户本轮的诉求是修间歇 412,扩到退出码体系属 scope creep。**推迟期间的默认行为**:永久错误继续退出 75(脚本按「非 0 即失败」处理不受影响;按 75 重试的脚本会对必然失败的请求多重试几次,浪费但无害)。**重新评估触发条件**(满足任一即重开):观测到永久错误以真实 HTTP 4xx 返回;或发布到 PyPI / 出现按退出码分支的外部脚本;或有用户反馈「对必然失败的请求反复重试」造成实际困扰。**可逆性**:双向门(改动量 <1 小时;采「新增码」而非「改 75 语义」即向后兼容),故不需要现在决定
 - 巨型 frontmatter 已知限制(2026-11-12):超过 `SINGLE_CALL_LIMIT`(15000 字符)的 frontmatter **一律不译、原样保留**,即使其中确有人读散文(如 gh-aw 的 42 条 JSON-schema `description`)也整块跳过——粒度是「整个 frontmatter」而非「按 key 挑散文」,因为没有 YAML 感知的价值判断;阈值 15000 是「8192 预算不截断」的推导值,不是网关 token 总量的直接标定值,故 15000~约 60000 字符之间存在一个「网关其实会接受、但译文必然被静默截断」的区间,现在统一走不译(比静默截断诚实)。**重开触发**:出现以散文为主的大 frontmatter 语料(用户报「frontmatter 里的说明文字没翻译」)——届时引入 YAML 感知的分段(仅译 `description`/`prompt` 类 value,其余原样),并给 frontmatter 补最低限度的结构校验(行数与 `---` 标记);或网关上调总量上限使 8192 预算能覆盖更长 frontmatter
