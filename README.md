@@ -103,6 +103,7 @@ cat page.html | md2zh - --format html
 - stdin 模式无扩展名,缺省 Markdown;`--filelist` 批量模式显式 `--format` 全局覆盖、缺省逐文件推断,同一列表可混合多种格式;
 - HTML 仅翻译文本节点:标签、属性、注释、doctype、实体与 `script/style/pre/code` 原始块经占位符隔离后不发送给模型,译文中还原为源文字节;TXT 零保护、空行分段;
 - 校验失败输出警告并采用译文,可用 `--repair N` 开启重译(文件仍算成功生成);
+- `-v/--verbose` 输出详细诊断到 stderr(API 重试/退避细节与块级进度;默认关闭),stdout 数据契约不变;
 - stdout 只输出数据:文件/批量模式输出成功译文路径(每行一个),stdin 模式输出译文正文;进度、跳过/忽略提示、警告、汇总全部走 stderr;
 - 错误消息格式:`md2zh: 上下文: 信息`;用户可见错误不打印 Python 堆栈;
 - 输出编码 UTF-8;源文件须为 UTF-8(含 BOM 亦可),否则返回退出码 65;

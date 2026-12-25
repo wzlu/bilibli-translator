@@ -78,6 +78,7 @@ md2zh FILE | md2zh - | md2zh --filelist LIST [选项]   # txt2zh 为同一入口
   --format FMT      输入格式 md/html/txt(默认按扩展名推断;stdin 模式缺省 md;批量模式显式值全局覆盖)
   --filelist LIST   文件列表(每行一个文件,# 注释行忽略;重复行保序去重)
   -c/--max-threads N   --filelist 模式最大线程数(默认 10;仅批量生效)
+  -v/--verbose      输出诊断到 stderr(API 重试/退避细节与块级进度;默认关闭)
   --force           覆盖已存在的 *_zh.<原扩展名>(默认跳过)
   --repair N        校验失败后的重译次数 0-2(默认 0;失败一律采用译文)
   --glossary FILE   术语表 JSON 文件(缺省加载用户配置目录默认文件)
