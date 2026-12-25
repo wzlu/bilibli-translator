@@ -33,6 +33,7 @@
 - 📚 **术语表**:支持自定义术语对照,缺省自动加载用户配置目录默认术语表
 - 🔌 **管道过滤器**:`md2zh -` 从 stdin 读入、译文写 stdout,可直接嵌入 unix 管道;字节保真输出(绕开平台行尾翻译,统一 LF)
 - 🐚 **unix-cli 规范**:stdout 只输出数据——文件/批量模式输出译文路径(可管道),stdin 模式输出译文正文;进度/警告走 stderr;标准退出码;`--help`/`-V`/`--version` 完备
+- 🔍 **详细诊断**:`-v/--verbose` 输出 API 重试/退避细节与块级翻译进度到 stderr(长退避等待期间可见);stdout 数据契约不变,默认关闭
 - 🚫 **忽略列表**:`--filelist` 批量模式自动读取当前目录 `.translateignore`(精确路径 + 通配模式),命中文件略过不翻译
 - ⚡ **批量并发**:`--filelist` 批量模式多线程并行翻译(默认最多 10,`-c N` 可调),译文路径完成即输出(顺序不定)
 - 🏠 **本地离线翻译**:`--ollama` 使用本机 ollama(`index-translate-9b:latest`)离线翻译,内容不出本机;强制单线程(本地 9B 模型并发无收益)
@@ -80,6 +81,9 @@ md2zh ABC.md --glossary g.json
 
 # 校验失败时自动重译至多 2 次(默认不重译、直接采用译文)
 md2zh ABC.md --repair 2
+
+# 输出详细诊断(API 重试/退避细节与块级进度,写 stderr;长退避等待期间可见)
+md2zh ABC.md -v
 
 # 使用本地 ollama 离线翻译(强制单线程)
 md2zh ABC.md --ollama
@@ -211,6 +215,7 @@ python -m pytest -v --junitxml=reports/junit.xml   # 生成测试报告
 - 忽略列表通配匹配:`**` 与段内 `*` 语义同 gitignore 子集;无 `**` 的相对模式可能轻微过匹配段边界(如 `docs/a*.md` 会命中 `xdocs/a.md`),损害有界(多跳过可在 stderr 审计)。
 - 批量模式 Ctrl-C/下游管道关闭后,未启动任务会被取消,在飞 worker 秒级收尾(退避等待可被取消唤醒);流静默期(无数据到达)最坏等 120s 读超时才退出。
 - 504 网关超时与 412 前置拒绝共用专属退避计划(25s/50s 快速两轮 + 5m/10m 长退避,共 4 次重试):单文件最坏约 34 分钟才报失败,批量模式下对应 worker 线程占用同样时长;若源于后端确定性超时/持续拒绝,任何退避都不收敛、5 次尝试后仍退出 75。
+- verbose 诊断(外观性):重试消息的尝试总数随错误类型变化(504→502 时「第 2/5」变「第 2/3」);取消竞态窗口内可能多打一行「后重试」——均为 stderr 诊断外观问题,不影响翻译正确性。
 - 批量列表去重按路径字符串精确匹配,同一文件的不同写法(如 `a.md` 与 `./a.md`)不去重;两个进程并发跑重叠列表的竞态未根治(无锁文件)——损害有界(至多多一次 API 调用,原子写保证结果正确)。
 - `--ollama` 本地后端:模型 thinking 输出计入输出预算(max_tokens),超长输出可能被静默截断;120s 超时对本地慢速推理余量有限;代理环境下 localhost 请求未豁免 HTTP_PROXY(需直连时自行设置 no_proxy)。
 - 多格式(HTML):HTML 属性(alt/title/placeholder)不译,`lang`/`meta` 不改写;HTML5 双重转义态(如 script 内 `<!--<script>`)与 textarea/title 的 RCDATA 语义不特判,CDATA 内含 `>` 在首个 `>` 处截断;正文以 `<`+字母 开头(如 `<apple`)会被当作标签误保护、该段不翻译;畸形 HTML(未闭合标签/引号)余文不保护地进入送译文本(protect→restore 往返恒等;译文若改写余文将触发裸字符校验警告)。
@@ -224,8 +229,8 @@ python -m pytest -v --junitxml=reports/junit.xml   # 生成测试报告
 
 - 代码仓库:https://github.com/wzlu/bilibli-translator
 - 变更日志:`CHANGELOG.md`
-- 设计规格:`docs/superpowers/specs/2026-10-12-md2zh-translator-design.md`(批量多线程:`2026-10-13-filelist-multithreading-design.md`;本地 ollama 后端:`2026-10-13-ollama-local-backend-design.md`;多格式支持:`2026-10-15-multiformat-html-txt-design.md`;批量前置判断顺序:`2026-10-22-batch-prefilter-order-design.md`)
-- 实施计划:`docs/superpowers/plans/2026-10-12-md2zh-translator.md`(批量多线程:`2026-10-13-filelist-multithreading.md`;本地 ollama 后端:`2026-10-13-ollama-local-backend.md`;多格式支持:`2026-10-15-multiformat-html-txt.md`;批量前置判断顺序:`2026-10-22-batch-prefilter-order.md`)
+- 设计规格:`docs/superpowers/specs/2026-10-12-md2zh-translator-design.md`(批量多线程:`2026-10-13-filelist-multithreading-design.md`;本地 ollama 后端:`2026-10-13-ollama-local-backend-design.md`;多格式支持:`2026-10-15-multiformat-html-txt-design.md`;批量前置判断顺序:`2026-10-22-batch-prefilter-order-design.md`;`-v/--verbose` 诊断:`2026-12-25-md2zh-verbose-design.md`)
+- 实施计划:`docs/superpowers/plans/2026-10-12-md2zh-translator.md`(批量多线程:`2026-10-13-filelist-multithreading.md`;本地 ollama 后端:`2026-10-13-ollama-local-backend.md`;多格式支持:`2026-10-15-multiformat-html-txt.md`;批量前置判断顺序:`2026-10-22-batch-prefilter-order.md`;`-v/--verbose` 诊断:`2026-12-25-md2zh-verbose.md`)
 - API 参考实现:`references/call_api.py`
 
 ## 许可证
