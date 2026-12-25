@@ -58,6 +58,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="校验失败后的重译次数 0-2(默认 0;失败一律采用译文,不回退原文)")
     parser.add_argument("-c", "--max-threads", type=int, default=None, metavar="N",
                         help="--filelist 模式最大并发线程数(默认 10;仅批量模式生效)")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="输出诊断信息到 stderr(API 重试/退避细节与块级进度;默认关闭)")
     parser.add_argument("-V", "--version", action="version",
                         version=(f"{_prog()} {__version__}\n"
                                  "Copyright (C) 2026 Wenzel\n"
@@ -111,6 +113,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
+        # 诊断开关在派发前设置:三种模式(单文件/批量/stdin)共用,线程池启动前只读
+        api.VERBOSE = args.verbose
         try:
             glossary = api.load_glossary(args.glossary)
         except FileNotFoundError as e:

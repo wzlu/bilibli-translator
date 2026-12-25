@@ -17,6 +17,8 @@ OLLAMA_API_BASE = "http://localhost:11434/v1"
 OLLAMA_MODEL = "index-translate-9b:latest"
 DEFAULT_GLOSSARY = os.path.join(os.path.expanduser("~"), ".config", "md2zh", "glossary.json")
 
+VERBOSE = False  # 详细诊断开关:cli 在 main() 解析后设置,线程池启动前只读
+
 RETRY_TIMES = 2
 # 非 504 故障的重试次数(504 走专属长计划,见 GATEWAY_TIMEOUT_BACKOFFS)。
 # 首次重试前等待秒数,之后按 2 的幂翻倍(1s、2s)。取 1s 的依据:实测瞬时 412 在

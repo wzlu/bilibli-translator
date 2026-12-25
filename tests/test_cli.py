@@ -456,3 +456,30 @@ def test_help_mentions_format_and_html_example(capsys):
     assert "--format" in out
     assert "page.html" in out
     assert "txt2zh" in out
+
+
+@pytest.mark.parametrize("flag", ["-v", "--verbose"])
+def test_verbose_flag_parses(flag):
+    args = cli.parse_args(["a.md", flag])
+    assert args.verbose is True
+    assert cli.parse_args(["a.md"]).verbose is False
+
+
+def test_main_sets_verbose_switch(monkeypatch, tmp_path):
+    # -v 经 main 设置模块级开关 api.VERBOSE(线程池启动前只读);无 -v 时复位 False
+    src = tmp_path / "A.md"
+    src.write_text("# Hi", encoding="utf-8")
+    monkeypatch.setattr(api, "load_glossary", lambda *a, **k: [])
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: "# 你好")
+    monkeypatch.setattr(api, "VERBOSE", False)
+    assert cli.main(["-v", str(src)]) == translator.EX_OK
+    assert api.VERBOSE is True
+    assert cli.main([str(src)]) == translator.EX_OK
+    assert api.VERBOSE is False
+
+
+def test_help_contains_verbose(capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--help"])
+    assert e.value.code == 0
+    assert "-v, --verbose" in capsys.readouterr().out
