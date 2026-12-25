@@ -44,12 +44,9 @@ UNSENDABLE_LIMIT = 12000
 # 上界;完成通知经 done-callback 入队,O(1) 即时,不给「完成即输出」增加延迟
 WAIT_POLL_INTERVAL = 0.5
 
-_stderr_lock = threading.Lock()
-
-
 def _warn(message: str) -> None:
-    """stderr 警告串行化:批量多线程下避免行间交错。"""
-    with _stderr_lock:
+    """stderr 警告串行化:与 api 层共享 api._stderr_lock,批量多线程下跨层单行也不交错。"""
+    with api._stderr_lock:
         print(message, file=sys.stderr)
 
 

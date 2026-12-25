@@ -1074,6 +1074,35 @@ def test_warn_serializes_concurrent_lines(monkeypatch):
             assert line in (msg_a, msg_b), "并发 _warn 行间交错"
 
 
+def test_cross_layer_stderr_lines_do_not_interleave(monkeypatch):
+    # 终审 Important:api 层与 translator 层各持一把锁互不排斥,跨层并发时
+    # 行间可交错(_SplitWriter 实证 328/400 行损坏)。共享同一把锁后,跨层也不交错
+    writer = _SplitWriter()
+    monkeypatch.setattr(sys, "stderr", writer)
+    monkeypatch.setattr(api, "VERBOSE", True)
+    msg_a = "md2zh: 第 1/5 次尝试失败: " + "A" * 200
+    msg_b = "md2zh: docs/a.md: 块 1/8: " + "B" * 200
+
+    def spam_api(msg):
+        for _ in range(100):
+            api._vprint(msg)
+
+    def spam_translator(msg):
+        for _ in range(100):
+            translator._warn(msg)
+
+    threads = [threading.Thread(target=spam_api, args=(msg_a,)),
+               threading.Thread(target=spam_translator, args=(msg_b,))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert writer.buf, "并发输出为空,断言失效"
+    for line in writer.buf.split("\n"):
+        if line:
+            assert line in (msg_a, msg_b), "跨层 stderr 行间交错"
+
+
 def test_run_batch_stderr_goes_through_warn(monkeypatch):
     # run_batch 主线程的 stderr 打印全部经 _warn 串行化(路由契约)
     seen: list[str] = []
