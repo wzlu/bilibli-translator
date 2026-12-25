@@ -1430,3 +1430,55 @@ def test_run_batch_ctrl_c_reaches_main_and_cancels_workers(monkeypatch):
     assert not t.is_alive()
     # 中断送达 → cancel 置位 → worker 感知,全链路应在轮询周期 0.5s 的 4 倍余量内
     assert marks["cancel_seen"] - marks["interrupt"] < 2.0
+
+
+def test_verbose_long_document_prints_chunk_progress(monkeypatch, capsys):
+    # verbose 下分段路径每块一行:块序号/总数、字符数、预算;带来源前缀
+    monkeypatch.setattr(api, "VERBOSE", True)
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: "译文")
+    monkeypatch.setattr(translator, "SINGLE_CALL_LIMIT", 100)
+    monkeypatch.setattr(translator, "CHUNK_SIZE", 100)
+    paras = "\n\n".join(f"第 {i} 段内容" for i in range(30))
+    translator._translate_document(paras, [], "http://x", "m", source="docs/a.md")
+    err = capsys.readouterr().err
+    assert "md2zh: docs/a.md: 块 1/" in err
+    assert "预算 4096 tokens" in err
+    assert err.count("md2zh: docs/a.md: 块 ") >= 2
+
+
+def test_verbose_single_call_prints_one_line(monkeypatch, capsys):
+    # 单次调用路径一行:字符数与 8192 预算
+    monkeypatch.setattr(api, "VERBOSE", True)
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: "译文")
+    translator._translate_document("短正文", [], "http://x", "m")
+    err = capsys.readouterr().err
+    assert "md2zh: 正文: 3 字符, 预算 8192 tokens" in err
+
+
+def test_verbose_frontmatter_prints_line(monkeypatch, capsys):
+    # frontmatter 独立翻译也打印一行(预算 8192)
+    monkeypatch.setattr(api, "VERBOSE", True)
+    outputs = iter(["---\ntitle: 你好\n---", "译文"])
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: next(outputs))
+    translator._translate_document("---\ntitle: Hello\n---\n\nBody", [], "http://x", "m")
+    err = capsys.readouterr().err
+    assert "md2zh: frontmatter: " in err
+    assert "预算 8192 tokens" in err
+
+
+def test_verbose_off_no_progress_lines(monkeypatch, capsys):
+    # 默认关闭:翻译过程 stderr 静默(既有行为不回归)
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: "译文")
+    translator._translate_document("短正文", [], "http://x", "m")
+    assert capsys.readouterr().err == ""
+
+
+def test_verbose_stdin_keeps_stdout_clean(monkeypatch, capsys):
+    # verbose 诊断全走 stderr:stdin 模式的 stdout 仍只有译文正文(管道契约不变)
+    monkeypatch.setattr(api, "VERBOSE", True)
+    monkeypatch.setattr(api, "translate_text", lambda *a, **k: "译文")
+    monkeypatch.setattr(sys, "stdin", _FakeStdin(b"# Hi"))
+    assert translator.run_stdin(glossary=[], api_base="http://x", model="m") == translator.EX_OK
+    captured = capsys.readouterr()
+    assert captured.out == "译文\n"
+    assert "md2zh: <stdin>: 正文: " in captured.err

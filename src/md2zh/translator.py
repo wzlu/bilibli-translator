@@ -53,6 +53,12 @@ def _warn(message: str) -> None:
         print(message, file=sys.stderr)
 
 
+def _vprint(message: str) -> None:
+    """verbose 进度诊断:开关在 api.VERBOSE,经 _warn 锁串行化。"""
+    if api.VERBOSE:
+        _warn(message)
+
+
 @dataclass
 class TranslateResult:
     status: str       # "ok" / "skipped" / "failed"
@@ -163,10 +169,14 @@ def _translate_document(text: str, glossary: list[str], api_base: str, model: st
         _warn(f"md2zh: 警告: {_source_prefix(source)}frontmatter 过长({len(fm)} 字符),原样保留不翻译")
         head = fm
     else:
+        _vprint(f"md2zh: {_source_prefix(source)}frontmatter: {len(fm)} 字符, "
+                f"预算 {MAX_TOKENS_SINGLE} tokens")
         head = _translate_frontmatter(fm, glossary, api_base, model, ollama=ollama,
                                       cancel=cancel)
 
     if len(protected) <= SINGLE_CALL_LIMIT:
+        _vprint(f"md2zh: {_source_prefix(source)}正文: {len(protected)} 字符, "
+                f"预算 {MAX_TOKENS_SINGLE} tokens")
         body = _translate_chunk(protected, glossary, api_base, model, MAX_TOKENS_SINGLE,
                                 source=source, repair=repair, ollama=ollama, fmt=fmt,
                                 cancel=cancel)
@@ -259,7 +269,8 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
     parts: list[str] = []
     prev_context = ""
     half = CONTEXT_TAIL // 2
-    for chunk in fmt.chunk_text(text, CHUNK_SIZE):
+    chunks = fmt.chunk_text(text, CHUNK_SIZE)
+    for i, chunk in enumerate(chunks, 1):
         # chunk 边界协作取消:批量中断时在飞文件快速收尾,异常先于原子写,不落半成品译文
         if cancel is not None and cancel.is_set():
             raise api.TranslateError("已取消")
@@ -274,6 +285,8 @@ def _translate_long(text: str, glossary: list[str], api_base: str, model: str,
         # 不可分割的超限块(如大表格)按块长放大输出预算,避免确定性截断;
         # 封顶于网关上限(可切分的巨块已由 markdown.FORCE_SPLIT_LIMIT 强制切分)
         budget = min(max(MAX_TOKENS_CHUNK, len(chunk) * 2 + 200), MAX_TOKENS_CEILING)
+        _vprint(f"md2zh: {_source_prefix(source)}块 {i}/{len(chunks)}: {len(chunk)} 字符, "
+                f"预算 {budget} tokens")
         translated = _translate_chunk(chunk, glossary, api_base, model,
                                       budget, context=prev_context, source=source,
                                       repair=repair, ollama=ollama, fmt=fmt,
